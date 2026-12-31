@@ -1,0 +1,255 @@
+/// Runs the window's jobs off the UI thread.
+namespace stow
+
+/// Where sites and known hosts are kept. `STOW_HOME` moves it, for tests.
+pub fn store_dir() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("STOW_HOME") ?? ""
+    if own.len > 0 { return own }
+    let base = std.sys.config_dir() ?? std.sys.temp_dir()
+    "$base/Stow"
+}
+
+pub fn places() -> Places needs { std.sys.Env, std.sys.Process } {
+    Places {
+        hosts: "${store_dir()}/known_hosts", home: std.sys.home_dir() ?? "/"
+        keys: "${trim_slash(std.sys.temp_dir())}/stow-key-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    }
+}
+
+/// Serves `jobs` until the channel closes, answering each on `out`.
+pub fn serve(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Reply>, at: Places)
+    needs { Net, std.sys.Fs, std.sys.Clock, std.sys.Process, Mac }
+{
+    let w = Wire.open(at)
+    defer w.close()
+    while true {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        let id = job.id
+        w.slot = if job.op is .Transfer { slot, .. } { slot } else { -1 }
+        let outcome = try { run(mut w, job, out)? } catch {
+            Fault { kind, message, detail } => .Failed { fault: Fault { kind, message, detail } }
+        }
+        // Before the answer, after which the window decides which tunnels to end.
+        w.let_go()
+        let _ = out.send(Reply { id, outcome })
+        Net.wake()
+    }
+}
+
+priv fn run(mut w: Wire, job: Job, out: std.sync.Channel<Reply>) -> Outcome
+    needs { Net, std.sys.Fs, std.sys.Clock, std.sys.Process, Mac } fails { Fault }
+{
+    let login = job.login
+    let local = job.side == .Local
+    match job.op {
+        .Connect => {
+            let path = if local { w.home.clone() } else { w.connect(login)? }
+            let entries = if local { list_local(path)? } else { w.list(login, path)? }
+            .Listed { path, entries }
+        }
+        .List { path } => {
+            let entries = if local { list_local(path)? } else { w.list(login, path)? }
+            .Listed { path: path.clone(), entries }
+        }
+        .MakeDir { path } => {
+            if local { std.sys.Fs.create_dir(path) catch { e => fail disk_fault(e) } } else { w.make_dir(login, path)? }
+            .Changed
+        }
+        .Rename { from, to, dir } => {
+            if local {
+                if on_disk(to)? && !std.text.eq_fold(from, to) { fail fault(.Denied, "${leaf_name(to)} already exists.") }
+                std.sys.Fs.rename(from, to) catch { e => fail disk_fault(e) }
+            } else {
+                w.rename(login, from, to, dir)?
+            }
+            .Changed
+        }
+        .Delete { parent, items } => {
+            for item in items {
+                let path = child_path(parent, item.name)
+                if local {
+                    if Mac.trash(path) == 0 { fail fault(.Denied, "${item.name} could not be moved to the Trash.") }
+                } else {
+                    w.remove(login, path, item.dir)?
+                }
+            }
+            .Changed
+        }
+        .Check { dir, names } => {
+            let there: Set<str> = Set.new()
+            for e in if local { list_local(dir)? } else { w.list(login, dir)? } { there.insert(e.name.clone()) }
+            // The default macOS volume ignores case, so ask the disk as well as the listing.
+            let clash: Vec<str> = []
+            for n in names { if there.contains(n) || (local && on_disk(child_path(dir, n))?) { clash.push(n.clone()) } }
+            .Clashes { names: clash, all: there.items() }
+        }
+        .Transfer { slot, work } => transfer(mut w, login, slot, work) { files, bytes =>
+            let _ = out.send(Reply { id: job.id, outcome: .Sized { files, bytes } })
+            Net.wake()
+        }?
+        .Look { path } => {
+            let name = leaf_name(path)
+            // Every protocol can list a folder; not every one can describe a single file.
+            for e in w.list(login, parent_path(path))? {
+                if e.name == name { return .Seen { there: true, size: e.size, modified: e.modified } }
+            }
+            .Seen { there: false, size: 0, modified: 0 }
+        }
+        .Launch { app, file } => {
+            launch(app, file)?
+            .Changed
+        }
+    }
+}
+
+priv fn launch(app: str, file: str) needs { std.sys.Process } fails { Fault } {
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, app)
+    std.sys.arg(mut cmd, file)
+    std.sys.timeout(mut cmd, 20000000000)
+    let _ = std.sys.Process.run(cmd) catch { _ => fail fault(.Other, "${app_name(app)} did not open ${leaf_name(file)}. Use “Choose editor…” in the commands (⌘K) to pick another app.") }
+}
+
+priv fn on_disk(path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.exists(path) catch { e => fail disk_fault(e) }
+}
+
+pub fn disk_fault(e: std.sys.IoError) -> Fault {
+    let name = leaf_name(e.path)
+    match e.kind {
+        .NotFound => fault(.Missing, "$name no longer exists.")
+        .Denied => fault(.Denied, "macOS does not let Stow use $name.")
+        .NotPermitted => fault(.Denied, "macOS does not let Stow use $name.")
+        .Exists => fault(.Denied, "$name already exists.")
+        .NotEmpty => fault(.Denied, "$name already exists and is not empty.")
+        .NotDir => fault(.Missing, "$name is not a folder.")
+        .IsDir => fault(.Denied, "$name is a folder.")
+        _ => fault(.Other, "$name could not be used.")
+    }
+}
+
+pub fn list_local(path: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let offset = zone_offset()
+    let out: Vec<Entry> = []
+    let found = std.sys.Fs.list(path) catch { e => fail disk_fault(e) }
+    for d in found {
+        // A dangling link has no target to describe, but it is still there to rename or delete.
+        let st = std.sys.Fs.stat(child_path(path, d.name)) catch { _ => {
+            out.push(Entry { name: d.name.clone(), link: true })
+            continue
+        } }
+        let dir = st.kind == .Dir
+        out.push(Entry {
+            name: d.name.clone()
+            dir
+            link: d.kind == .Symlink
+            size: if dir { 0 } else { st.len }
+            modified: st.modified.ns / 1000000000 + offset
+        })
+    }
+    out
+}
+
+priv struct Step { source: str, target: str, size: u64 }
+
+priv struct Plan {
+    steps: Vec<Step> = []
+    dirs: Vec<str> = []
+    skipped: u64 = 0
+}
+
+priv fn stopped(slot: i32) needs { Net } fails { Fault } {
+    if Net.slot_cancelled(slot) != 0 { fail fault(.Cancelled, "Cancelled.") }
+}
+
+priv fn survey(mut w: Wire, login: Login, slot: i32, from: Side, source: str, target: str, mut plan: Plan)
+    needs { Net, std.sys.Fs, std.sys.Clock } fails { Fault }
+{
+    stopped(slot)?
+    plan.dirs.push(target.clone())
+    let entries = if from == .Local { list_local(source)? } else { w.list(login, source)? }
+    for e in entries {
+        if e.name == ".DS_Store" { continue }
+        // Never follow links out of the folder: they can loop, and point anywhere.
+        if e.link && (e.dir || from == .Remote) {
+            plan.skipped += 1
+            continue
+        }
+        let a = child_path(source, e.name)
+        let b = child_path(target, e.name)
+        if e.dir { survey(mut w, login, slot, from, a, b, mut plan)? } else { plan.steps.push(Step { source: a, target: b, size: e.size }) }
+    }
+}
+
+priv fn transfer(mut w: Wire, login: Login, slot: i32, work: Move, sized: |u64, u64| -> ()) -> Outcome
+    needs { Net, std.sys.Fs, std.sys.Clock } fails { Fault }
+{
+    let plan = Plan {}
+    let from = work.to.other()
+    if work.dir {
+        survey(mut w, login, slot, from, work.source, work.target, mut plan)?
+    } else {
+        let size = work.size
+        if from == .Local {
+            let st = std.sys.Fs.stat(work.source) catch { e => fail disk_fault(e) }
+            size = st.len
+        }
+        plan.steps.push(Step { source: work.source.clone(), target: work.target.clone(), size })
+    }
+    let total = 0u64
+    for s in plan.steps { total += s.size }
+    sized(plan.steps.len(), total)
+    for d in plan.dirs {
+        stopped(slot)?
+        if work.to == .Local {
+            std.sys.Fs.make_dir_all(d) catch { e => fail disk_fault(e) }
+        } else {
+            ensure_dir(mut w, login, d)?
+        }
+    }
+    for s in plan.steps {
+        stopped(slot)?
+        if work.to == .Local { fetch(mut w, login, slot, s)? } else { store(mut w, login, slot, s)? }
+    }
+    .Finished { files: plan.steps.len(), bytes: total, skipped: plan.skipped }
+}
+
+/// Creates a remote folder unless it is already there. Servers report both cases alike, so a
+/// refusal counts as success when the folder can be listed.
+priv fn ensure_dir(mut w: Wire, login: Login, path: str) needs { Net, std.sys.Clock } fails { Fault } {
+    try { w.make_dir(login, path)? } catch {
+        Fault { kind, message, detail } => {
+            let _ = w.list(login, path) catch { _ => fail Fault { kind, message, detail } }
+        }
+    }
+}
+
+/// Downloads next to the target and renames at the end, so a broken transfer never leaves half a
+/// file under the real name or destroys the one that was there.
+priv fn fetch(mut w: Wire, login: Login, slot: i32, s: Step) needs { Net, std.sys.Fs } fails { Fault } {
+    let part = "${s.target}.stowpart"
+    try { w.download(login, s.source, part, slot)? } catch {
+        Fault { kind, message, detail } => {
+            let _ = std.sys.Fs.remove(part) catch { _ => {} }
+            fail Fault { kind, message, detail }
+        }
+    }
+    std.sys.Fs.rename(part, s.target) catch { e => {
+        let _ = std.sys.Fs.remove(part) catch { _ => {} }
+        fail disk_fault(e)
+    } }
+}
+
+priv fn store(mut w: Wire, login: Login, slot: i32, s: Step) needs { Net, std.sys.Clock } fails { Fault } {
+    try { w.upload(login, s.source, s.target, s.size, slot)? } catch {
+        Fault { kind, message, detail } => {
+            // FTP and SFTP keep what has arrived, and S3 discards it. WebDAV servers differ: Apache
+            // still has the file that was there before, and deleting would lose it.
+            if kind == .Cancelled && (login.site.protocol.is_ftp() || login.site.protocol == .Sftp) {
+                let _ = w.remove(login, s.target, false) catch { _ => {} }
+            }
+            fail Fault { kind, message, detail }
+        }
+    }
+}

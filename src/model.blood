@@ -1,0 +1,234 @@
+/// The vocabulary shared by the protocol workers and the window.
+namespace stow
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Protocol { Sftp, Ftp, Ftps, FtpsImplicit, S3, Dav, DavPlain }
+
+pub fn Protocol.label(p: Protocol) -> str {
+    match p {
+        .Sftp => "SFTP"
+        .Ftp => "FTP"
+        .Ftps => "FTPS"
+        .FtpsImplicit => "FTPS (implicit)"
+        .S3 => "S3"
+        .Dav => "WebDAV"
+        .DavPlain => "WebDAV (HTTP)"
+    }
+}
+
+pub fn Protocol.default_port(p: Protocol) -> u64 {
+    match p {
+        .Sftp => 22
+        .Ftp => 21
+        .Ftps => 21
+        .FtpsImplicit => 990
+        .S3 => 443
+        .Dav => 443
+        .DavPlain => 80
+    }
+}
+
+pub fn Protocol.scheme(p: Protocol) -> str {
+    match p {
+        .Sftp => "sftp"
+        .Ftp => "ftp"
+        .Ftps => "ftp"
+        .FtpsImplicit => "ftps"
+        .S3 => "s3"
+        .Dav => "https"
+        .DavPlain => "http"
+    }
+}
+
+pub fn Protocol.is_ftp(p: Protocol) -> bool { p == .Ftp || p == .Ftps || p == .FtpsImplicit }
+pub fn Protocol.is_dav(p: Protocol) -> bool { p == .Dav || p == .DavPlain }
+
+/// A saved connection. Secrets are never part of it: they live in the Keychain under `id`.
+@derive(Eq, std.Json)
+pub struct Site {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub protocol: Protocol = .Sftp
+    pub host: str = ""
+    /// Zero stands for the protocol's own port.
+    pub port: u64 = 0
+    pub user: str = ""
+    /// Where to start; empty asks the server for its home directory.
+    pub path: str = ""
+    pub key_file: str = ""
+    pub aws_region: str = "us-east-1"
+    pub bucket: str = ""
+    pub virtual_host: bool = false
+    pub insecure_tls: bool = false
+    /// Reach the SFTP server through AWS Systems Manager. `host` is then an instance ID, and an
+    /// empty `aws_region` leaves the choice to the profile.
+    pub ssm: bool = false
+    pub aws_profile: str = ""
+}
+
+pub fn Site.title(s: Site) -> str {
+    if s.name.len > 0 { return s.name.clone() }
+    if s.protocol == .S3 && s.bucket.len > 0 { return s.bucket.clone() }
+    if s.host.len > 0 { return s.host.clone() }
+    s.protocol.label()
+}
+
+/// One line that tells two sites apart.
+pub fn Site.subtitle(s: Site) -> str {
+    if s.protocol == .S3 {
+        let host = if s.host.len > 0 { s.host.clone() } else { "s3.${s.aws_region}.amazonaws.com" }
+        return host
+    }
+    let who = if s.user.len > 0 { "${s.user}@" } else { "" }
+    let port = if s.port != 0 && s.port != s.protocol.default_port() { ":${s.port}" } else { "" }
+    "$who${s.host}$port"
+}
+
+/// Everything a worker needs to open a connection.
+@derive(Eq)
+pub struct Login {
+    pub site: Site
+    pub secret: str = ""
+    /// Record the host key the person has just confirmed.
+    pub accept_host: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub name: str
+    pub dir: bool = false
+    pub link: bool = false
+    pub size: u64 = 0
+    /// Seconds since 1970 read as wall-clock time where the listing is shown; zero is unknown.
+    pub modified: i64 = 0
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Side { Local, Remote }
+
+pub fn Side.other(s: Side) -> Side {
+    match s {
+        .Local => .Remote
+        .Remote => .Local
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FaultKind { Auth, HostNew, HostChanged, Certificate, Missing, Denied, Offline, Cancelled, Other }
+
+@derive(Eq, Show)
+pub struct Fault {
+    pub kind: FaultKind = .Other
+    pub message: str
+    /// The SHA-256 fingerprint for the two host-key kinds.
+    pub detail: str = ""
+}
+
+@derive(Eq)
+pub struct Item {
+    pub name: str
+    pub dir: bool
+}
+
+/// Moves one file or one whole folder between the two sides.
+@derive(Eq)
+pub struct Move {
+    pub to: Side
+    pub source: str
+    pub target: str
+    pub dir: bool
+    /// Known from the listing; a folder is measured by the worker.
+    pub size: u64 = 0
+}
+
+@derive(Eq)
+pub enum Op {
+    /// Finds the starting directory, then lists it.
+    Connect
+    List { path: str }
+    MakeDir { path: str }
+    Rename { from: str, to: str, dir: bool }
+    Delete { parent: str, items: Vec<Item> }
+    /// Which of `names` already exist in `dir`.
+    Check { dir: str, names: Vec<str> }
+    Transfer { slot: i32, work: Move }
+    /// The size and date of one file.
+    Look { path: str }
+    /// Opens a file of this Mac in an app.
+    Launch { app: str, file: str }
+}
+
+pub struct Job {
+    pub id: u64
+    pub side: Side
+    pub login: Login
+    pub op: Op
+}
+
+pub enum Outcome {
+    Listed { path: str, entries: Vec<Entry> }
+    Changed
+    /// `all` is everything already in the folder, so that a free name can be found.
+    Clashes { names: Vec<str>, all: Vec<str> }
+    /// A transfer has counted its work. Sent once, before the first byte.
+    Sized { files: u64, bytes: u64 }
+    /// `skipped` counts links inside a folder, which are never followed.
+    Finished { files: u64, bytes: u64, skipped: u64 }
+    Seen { there: bool, size: u64, modified: i64 }
+    Failed { fault: Fault }
+}
+
+pub struct Reply { pub id: u64, pub outcome: Outcome }
+
+/// Joins an absolute directory and a name that has already passed [[safe_name]].
+pub fn child_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+pub fn parent_path(path: str) -> str {
+    let trimmed = trim_slash(path)
+    let at = trimmed.rfind("/") ?? 0
+    if at == 0 { "/" } else { trimmed[0..at].clone() }
+}
+
+pub fn leaf_name(path: str) -> str {
+    let trimmed = trim_slash(path)
+    if trimmed == "/" { return "/" }
+    match std.text.rfind(trimmed, "/") catch { NotFound {} => return trimmed } {
+        at => trimmed[at + 1..trimmed.len].clone()
+    }
+}
+
+/// Collapses repeated and trailing slashes and keeps the path absolute.
+pub fn trim_slash(path: str) -> str {
+    let out = ""
+    for part in path.split("/") {
+        if part.len > 0 {
+            out.push("/")
+            out.push(part)
+        }
+    }
+    if out.len == 0 { "/" } else { out }
+}
+
+/// Whether a name is a single path component that every protocol can carry. A server chooses the
+/// names it lists, so this also keeps a download inside the folder it was dropped on.
+pub fn safe_name(name: str) -> bool {
+    if name.len == 0 || name == "." || name == ".." { return false }
+    let bytes: [u8] = name
+    for b in bytes { if b == 47 || b < 32 || b == 127 { return false } }
+    true
+}
+
+/// "report 2.pdf" for "report.pdf" when that name is taken, then "report 3.pdf" and so on.
+pub fn free_name(name: str, dir: bool, taken: |str| -> bool) -> str {
+    let dot = if dir { name.len } else { name.rfind(".") ?? name.len }
+    if dot == 0 { dot = name.len }
+    let n = 2u64
+    while true {
+        let candidate = "${name[0..dot]} $n${name[dot..name.len]}"
+        if !taken(candidate) { return candidate }
+        n += 1
+    }
+    name.clone()
+}

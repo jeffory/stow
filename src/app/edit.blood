@@ -1,0 +1,274 @@
+/// Editing server files in another app: a private copy is downloaded and opened, and each time it
+/// is saved the person is asked whether to send it back.
+namespace stow
+
+/// More files than this at once is more likely a slip than a wish.
+priv const EDIT_LIMIT: u64 = 10
+
+/// Size and date of a file on the server, to notice that someone else has changed it.
+@derive(Copy, Eq, Show)
+pub struct Mark { pub size: u64, pub modified: i64 }
+
+/// Date and length of a copy on disk.
+@derive(Copy, Eq, Show)
+pub struct Stamp { pub at: i64 = 0, pub len: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum EditStage { Fetching, Open, Checking, Sending }
+
+/// Why sending a copy back might destroy something.
+@derive(Copy, Eq, Show)
+pub enum Doubt { None, Changed, Gone }
+
+pub struct Edit {
+    pub id: u64
+    pub login: Login
+    /// On the server.
+    pub path: str
+    pub name: str
+    /// The copy on this Mac, alone in a folder of its own.
+    pub file: str
+    pub stage: EditStage = .Fetching
+    /// The server's file when it last matched the copy; nothing when that is not known.
+    pub theirs: Option<Mark> = .None
+    /// Fingerprints of the copy as the server has it, as last seen on disk, and as being sent.
+    pub base: u64 = 0
+    pub ours: u64 = 0
+    pub sent: u64 = 0
+    /// On disk at the last look. A copy is only read once this holds still.
+    pub stamp: Stamp = Stamp {}
+    pub moving: bool = false
+    /// A question about this copy is waiting to be shown.
+    pub ask: bool = false
+    pub doubt: Doubt = .None
+}
+
+pub fn Edit.unsent(e: Edit) -> bool { e.stage != .Fetching && e.ours != e.base }
+
+pub fn app_name(path: str) -> str {
+    let name = leaf_name(path)
+    if name.ends_with(".app") { name[0..name.len - 4].clone() } else { name }
+}
+
+pub fn Model.edit_at(m: Model, id: u64) -> Option<u64> { m.edits.find_index { e => e.id == id } }
+
+/// Opens the selected files in the editor, asking first which one that is.
+pub fn Model.edit_selection(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    let ix = m.active
+    let side = m.tabs[ix].focus
+    let files: Vec<str> = []
+    for i in m.tabs[ix].panes[side.ix()].rows {
+        let e = m.tabs[ix].panes[side.ix()].entries[i]
+        if !e.dir && m.tabs[ix].panes[side.ix()].picked.contains(e.name) { files.push(child_path(m.tabs[ix].panes[side.ix()].path, e.name)) }
+    }
+    if files.len() == 0 { return m.say("Select a file to edit", "", .Warning, mut cmds) }
+    if files.len() > EDIT_LIMIT { return m.say("Too many files to edit", "Select at most $EDIT_LIMIT at a time.", .Warning, mut cmds) }
+    if m.editor.len == 0 {
+        m.edit_next = true
+        m.effects.push(.ChooseEditor)
+        return
+    }
+    let login = m.tabs[ix].login.clone()
+    for path in files { if side == .Local { m.launch(login, path) } else { m.begin_edit(login, path) } }
+}
+
+/// The app picked in the open panel, or nothing when the panel was cancelled.
+pub fn Model.editor_chosen(mut m: Model, path: str, mut cmds: ui.Cmds<Msg>) {
+    let next = m.edit_next
+    m.edit_next = false
+    if path.len == 0 { return }
+    m.editor = path.clone()
+    m.effects.push(.Save)
+    if next && m.active < m.tabs.len() { m.edit_selection(mut cmds) } else { m.say("Files open in ${app_name(path)}", "", .Success, mut cmds) }
+}
+
+priv fn Model.launch(mut m: Model, login: Login, file: str) {
+    let _ = m.send_job(login, 0, .Local, .Launch { app: m.editor.clone(), file: file.clone() }, .Launch)
+}
+
+priv fn Model.begin_edit(mut m: Model, login: Login, path: str) {
+    for e in m.edits {
+        if e.path == path && e.login.site == login.site {
+            // Fetching it again would overwrite what has been edited.
+            if e.stage != .Fetching { m.launch(login, e.file.clone()) }
+            return
+        }
+    }
+    let id = m.fresh_id()
+    let name = leaf_name(path)
+    m.edits.push(Edit { id, login: login.clone(), path: path.clone(), name, file: "${m.desk}/$id/$name" })
+    m.look(id)
+}
+
+/// Asks the server for the file's size and date. What follows depends on the stage.
+priv fn Model.look(mut m: Model, id: u64) {
+    let i = m.edit_at(id) ?? { return }
+    let login = m.edits[i].login.clone()
+    let _ = m.send_job(login, 0, .Remote, .Look { path: m.edits[i].path.clone() }, .Look { edit: id })
+}
+
+pub fn Model.looked(mut m: Model, id: u64, move outcome: Outcome, mut cmds: ui.Cmds<Msg>) {
+    let i = m.edit_at(id) ?? { return }
+    let name = m.edits[i].name.clone()
+    let mark: Option<Mark> = .None
+    let known = false
+    let why = "It is no longer on the server."
+    match move outcome {
+        .Seen { size, modified, there } => {
+            known = true
+            if there { mark = .Some(Mark { size, modified }) }
+        }
+        .Failed { fault } => why = fault.message.clone()
+        _ => {}
+    }
+    match m.edits[i].stage {
+        .Fetching => {
+            if mark is .None {
+                let _ = m.edits.remove(i) ?? { return }
+                m.say("$name could not be opened", why, .Danger, mut cmds)
+                return
+            }
+            m.edits[i].theirs = mark
+            m.effects.push(.MakeDesk { dir: parent_path(m.edits[i].file) })
+            m.carry(id, .Local)
+        }
+        .Checking => {
+            m.edits[i].stage = .Open
+            if !known {
+                m.say("$name was not uploaded", why, .Danger, mut cmds)
+            } else if mark == m.edits[i].theirs {
+                m.send_edit(id)
+            } else {
+                m.edits[i].doubt = if mark is .None { .Gone } else { .Changed }
+                m.edits[i].ask = true
+            }
+            m.next_dialog()
+        }
+        // After an upload: this is now what the server has.
+        .Sending => {
+            m.edits[i].theirs = mark
+            m.edits[i].stage = .Open
+            m.next_dialog()
+        }
+        .Open => {}
+    }
+}
+
+/// Queues the download or the upload of a copy.
+priv fn Model.carry(mut m: Model, id: u64, to: Side) {
+    let i = m.edit_at(id) ?? { return }
+    let e = m.edits[i].clone()
+    let (source, target) = if to == .Local { (e.path.clone(), e.file.clone()) } else { (e.file.clone(), e.path.clone()) }
+    let size = if e.theirs is .Some(k) { k.size } else { 0u64 }
+    let t = m.fresh_id()
+    m.transfers.push(Transfer { id: t, name: e.name.clone(), login: e.login.clone(), bytes: size, edit: id, work: Move { to, source, target, dir: false, size } })
+    m.schedule()
+}
+
+priv fn Model.send_edit(mut m: Model, id: u64) {
+    let i = m.edit_at(id) ?? { return }
+    m.edits[i].stage = .Sending
+    m.edits[i].doubt = .None
+    m.edits[i].sent = m.edits[i].ours
+    m.carry(id, .Remote)
+}
+
+/// The person agreed to upload. Checks the server's file first, unless they already know.
+pub fn Model.agree(mut m: Model, id: u64) {
+    let i = m.edit_at(id) ?? { return }
+    if m.edits[i].stage != .Open { return }
+    m.edits[i].ask = false
+    if m.edits[i].doubt != .None || m.edits[i].theirs is .None { return m.send_edit(id) }
+    m.edits[i].stage = .Checking
+    m.look(id)
+}
+
+/// The transfer of a copy has ended.
+pub fn Model.edit_carried(mut m: Model, id: u64, to: Side, stage: Stage, mut cmds: ui.Cmds<Msg>) {
+    let i = m.edit_at(id) ?? { return }
+    let done = stage == .Done
+    if to == .Local {
+        if done {
+            m.edits[i].stage = .Open
+            m.effects.push(.Measure { edit: id })
+            m.launch(m.edits[i].login.clone(), m.edits[i].file.clone())
+        } else {
+            m.effects.push(.Discard { file: m.edits[i].file.clone(), base: 0 })
+            let _ = m.edits.remove(i) ?? { return }
+        }
+        return
+    }
+    if done {
+        // A save during the upload leaves `ours` ahead, and its question comes next.
+        m.edits[i].base = m.edits[i].sent
+        m.say("${m.edits[i].name} uploaded", "", .Success, mut cmds)
+        m.look(id)
+    } else {
+        // What a broken upload left on the server is our own doing, so there is nothing to compare.
+        m.edits[i].theirs = .None
+        m.edits[i].stage = .Open
+        m.next_dialog()
+    }
+}
+
+/// The copy as it is right after the download.
+pub fn Model.measured(mut m: Model, id: u64, print: u64, stamp: Stamp) {
+    let i = m.edit_at(id) ?? { return }
+    m.edits[i].base = print
+    m.edits[i].ours = print
+    m.edits[i].stamp = stamp
+}
+
+/// The main loop found the copy saved, and holding still. Returns whether to call for attention.
+pub fn Model.saved(mut m: Model, id: u64, print: u64) -> bool {
+    let i = m.edit_at(id) ?? { return false }
+    if print == m.edits[i].ours { return false }
+    m.edits[i].ours = print
+    if !m.edits[i].unsent() {
+        m.edits[i].ask = false
+        return false
+    }
+    // A question already on screen covers this save too: the latest copy is what gets sent.
+    if m.dialog is .Upload { edit } { if edit == id { return false } }
+    m.edits[i].ask = true
+    m.next_dialog()
+    true
+}
+
+/// The next copy to ask about.
+pub fn Model.next_question(mut m: Model) -> Option<u64> {
+    for i in 0..m.edits.len() {
+        if m.edits[i].ask && m.edits[i].stage == .Open {
+            m.edits[i].ask = false
+            return .Some(m.edits[i].id)
+        }
+    }
+    .None
+}
+
+/// A click on a row under "Editing": send what is unsent, or go back to the editor.
+pub fn Model.edit_clicked(mut m: Model, id: u64, mut cmds: ui.Cmds<Msg>) {
+    let i = m.edit_at(id) ?? { return }
+    if m.edits[i].stage != .Open { return }
+    if m.edits[i].unsent() { return m.show(.Upload { edit: id }, mut cmds) }
+    m.launch(m.edits[i].login.clone(), m.edits[i].file.clone())
+}
+
+pub fn Model.stop_edit(mut m: Model, id: u64) {
+    let i = m.edit_at(id) ?? { return }
+    m.effects.push(.Discard { file: m.edits[i].file.clone(), base: m.edits[i].base })
+    let _ = m.edits.remove(i) ?? { return }
+}
+
+/// "Try again" on a row of the transfer list.
+pub fn Model.retry_edit(mut m: Model, t: u64) {
+    let x = m.transfers.remove(t) ?? { return }
+    if x.work.to == .Local { return m.begin_edit(x.login, x.work.source) }
+    let i = m.edit_at(x.edit) ?? { return }
+    if m.edits[i].unsent() { m.agree(x.edit) }
+}
+
+/// The window is about to close, and the copies have just been looked at.
+pub fn Model.leave(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    if m.edits.any({ e => e.unsent() }) { m.show(.Leave, mut cmds) } else { cmds.quit() }
+}

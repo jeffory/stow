@@ -1,0 +1,946 @@
+/// Draws the window. Overlays come last so that they sit above the panes.
+namespace stow
+
+pub fn draw_window(m: Model, mut v: ui.View<Msg>) {
+    let t = m.theme
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(poraui.ink(t.background)) }) }) { mut v =>
+        v.row("main", ui.Box { h: .Fill }) { mut v =>
+            sidebar(m, mut v)
+            v.col("work", ui.Box { h: .Fill, pad: ui.Insets { right: GAP, bottom: GAP } }) { mut v =>
+                v.spacer("title", .Fill, .Fixed(TITLE_H))
+                if m.tabs.len() == 0 {
+                    welcome(m, mut v)
+                } else {
+                    tab_strip(m, mut v)
+                    v.row("panes", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+                        pane_view(m, mut v, .Local)
+                        pane_view(m, mut v, .Remote)
+                    }
+                }
+                v.spacer("gap", .Fill, .Fixed(GAP))
+                queue_view(m, mut v)
+            }
+        }
+        if m.dialog is .None { shortcuts(m, mut v) }
+        ghost(m, mut v)
+        menu_view(m, mut v)
+        dialogs(m, mut v)
+        poraui.toast_region(mut v, "toasts", m.toasts.view_of(), t) { key => .Toast { key: key.clone() } }
+    }
+}
+
+priv fn chord(ch: str, shift: bool) -> (ui.KeyIn, ui.Mods) { (.Char(ch.byte(0).to_u32()), ui.Mods { cmd: true, shift }) }
+
+priv fn shortcuts(m: Model, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    let keys = ["t", "w", "r", "a", "f", "j", "k", "[", "e"]
+    let acts = [Action.Connect, .CloseTab, .Refresh, .SelectAll, .Find, .Queue, .Palette, .Back, .Edit]
+    for i in 0..keys.len() {
+        let (k, mods) = chord(keys[i], false)
+        v.key(k, mods, .Do { action: acts[i] })
+    }
+    let shifted = ["n", "c", "."]
+    let shifted_acts = [Action.NewFolder, .CopyPath, .Hidden]
+    for i in 0..shifted.len() {
+        let (k, mods) = chord(shifted[i], true)
+        v.key(k, mods, .Do { action: shifted_acts[i] })
+    }
+    for i in 0..std.num.min(9, m.tabs.len()) { v.key(.Char(49 + i.to_u32()), cmd, .SelectTab { index: i }) }
+    v.key(.Tab, ui.Mods { ctrl: true }, .StepTab { back: false })
+    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .StepTab { back: true })
+    if m.tabs.len() == 0 { return }
+    v.key(.Up, ui.Mods {}, .Step { by: -1, extend: false })
+    v.key(.Down, ui.Mods {}, .Step { by: 1, extend: false })
+    v.key(.Up, ui.Mods { shift: true }, .Step { by: -1, extend: true })
+    v.key(.Down, ui.Mods { shift: true }, .Step { by: 1, extend: true })
+    v.key(.PageUp, ui.Mods {}, .Step { by: -15, extend: false })
+    v.key(.PageDown, ui.Mods {}, .Step { by: 15, extend: false })
+    v.key(.Home, ui.Mods {}, .Step { by: -1000000000, extend: false })
+    v.key(.End, ui.Mods {}, .Step { by: 1000000000, extend: false })
+    v.key(.Left, ui.Mods {}, .Focus { side: .Local })
+    v.key(.Right, ui.Mods {}, .Focus { side: .Remote })
+    v.key(.Enter, ui.Mods {}, .Do { action: .Open })
+    v.key(.Enter, cmd, .Do { action: .Transfer })
+    v.key(.Up, cmd, .Do { action: .Up })
+    v.key(.Backspace, ui.Mods {}, .Do { action: .Up })
+    v.key(.Backspace, cmd, .Do { action: .Delete })
+    v.key(.Delete, ui.Mods {}, .Do { action: .Delete })
+    v.key(.F(2), ui.Mods {}, .Do { action: .Rename })
+    if m.menu is .Some(_) { v.key(.Escape, ui.Mods {}, .CloseMenu) }
+}
+
+priv const METER_W: f32 = 160.0
+
+priv fn face(t: poraui.theme.Theme, size: f32, face: u8, color: poraui.core.RgbaColor) -> ui.Style {
+    ui.Style { font: ui.Font { size_pt: size, face, explicit_face: true, tabular_digits: true }, color: .Some(poraui.ink(color)) }
+}
+
+/// Shortens a name in the middle, keeping its extension readable.
+pub fn fit(name: str, width: f32, size: f32) -> str {
+    let n = std.text.char_count(name)
+    // Digits and capitals are wider than most small letters, which shows in names like i-0123456789.
+    let wide = 0u64
+    let bytes: [u8] = name
+    for b in bytes { if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) { wide += 1 } }
+    let max = (width / (size * (0.56 + 0.1 * wide.to_f32() / std.num.max(n, 1).to_f32()))).to_u64()
+    if n <= max || max < 8 { return name.clone() }
+    let tail = std.num.min(10, max / 3)
+    let out = ""
+    let i = 0u64
+    for c in std.text.chars(name) {
+        if i < max - tail - 1 { out.push_char(c) }
+        if i == max - tail - 1 { out.push("…") }
+        if i >= n - tail { out.push_char(c) }
+        i += 1
+    }
+    out
+}
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let units = ["KB", "MB", "GB", "TB", "PB"]
+    let x = bytes.to_f64() / 1000.0
+    let u = 0u64
+    while x >= 999.95 && u + 1 < units.len() {
+        x /= 1000.0
+        u += 1
+    }
+    "${std.text.fmt_f64_fixed(x, if x < 10.0 { 1 } else { 0 })} ${units[u]}"
+}
+
+pub fn time_text(at: i64) -> str {
+    if at <= 0 { return "" }
+    let d = std.time.utc(std.time.Timestamp { ns: at * 1000000000 })
+    let hh = "${d.time.hour.to_u64()}"
+    let mm = "${d.time.minute.to_u64()}"
+    if hh.len < 2 { hh = "0$hh" }
+    if mm.len < 2 { mm = "0$mm" }
+    "${d.date.day.to_u64()} ${std.time.month_short(d.date.month)} ${d.date.year}, $hh:$mm"
+}
+
+priv fn icon_button(mut v: ui.View<Msg>, key: str, label: str, icon: poraui.theme.IconName, t: poraui.theme.Theme, disabled: bool, move msg: Msg) {
+    poraui.button(mut v, key, label, t, poraui.Button { variant: .Ghost, size: .Sm, radius: .Md, icon: .Some(icon), icon_only: true, disabled }, move msg)
+}
+
+// Sidebar
+
+priv fn sidebar(m: Model, mut v: ui.View<Msg>) {
+    let t = m.theme
+    v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, gap: 4.0, pad: ui.Insets { left: 12.0, right: 12.0, top: TITLE_H + 8.0, bottom: 12.0 } }) { mut v =>
+        v.row("brand", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 6.0, bottom: 8.0 } }) { mut v =>
+            poraui.pora_icon(mut v, "logo", .ArrowLeftRight, 18.0, t.accent, "")
+            poraui.text(mut v, "name", "Stow", t, poraui.Text { size: 15.0, face: ui.FACE_SEMIBOLD })
+        }
+        poraui.button(mut v, "new", "New connection", t, poraui.Button { full_width: true, radius: .Lg, icon: .Some(.Plus) }, .Do { action: .Connect })
+        v.spacer("s1", .Fill, .Fixed(10.0))
+        v.row("label", ui.Box { pad: ui.Insets { left: 8.0, bottom: 2.0 } }) { mut v =>
+            poraui.text(mut v, "text", "Sites", t, poraui.Text { size: t.font_xs, face: ui.FACE_MEDIUM, muted: true })
+        }
+        if m.sites.len() == 0 {
+            v.col("none", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0 } }) { mut v =>
+                poraui.text(mut v, "text", "Saved connections appear here.", t, poraui.Text { size: t.font_sm, muted: true, width: .Fill })
+            }
+        }
+        v.scroll("sites", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..m.sites.len() { site_row(m, mut v, i) }
+        }
+        if m.edits.len() > 0 {
+            v.row("editing", ui.Box { pad: ui.Insets { left: 8.0, top: 6.0, bottom: 2.0 } }) { mut v =>
+                poraui.text(mut v, "text", "Editing", t, poraui.Text { size: t.font_xs, face: ui.FACE_MEDIUM, muted: true })
+            }
+            v.scroll("edits", ui.Box { h: .Fixed(std.num.min(5, m.edits.len()).to_f32() * 46.0), gap: 2.0 }) { mut v =>
+                for e in m.edits { edit_row(m, mut v, e) }
+            }
+        }
+        v.row("foot", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            icon_button(mut v, "theme", "Switch light and dark", .SunMoon, t, false, .Do { action: .Theme })
+            icon_button(mut v, "queue", "Show or hide transfers", .ArrowUpDown, t, false, .Do { action: .Queue })
+            v.spacer("space", .Fill, .Hug)
+            poraui.button(mut v, "palette", "⌘K", t, poraui.Button { variant: .Ghost, size: .Sm, radius: .Md }, .Do { action: .Palette })
+        }
+    }
+}
+
+priv fn site_row(m: Model, mut v: ui.View<Msg>, i: u64) {
+    let t = m.theme
+    let s = m.sites[i]
+    let open = false
+    for tab in m.tabs { if tab.login.site.id == s.id && tab.phase == .Ready { open = true } }
+    let bg = ui.Style { radius: 9.0, hover_bg: .Some(poraui.ink(t.fill_hover)), transition: .Curve(motion.SNAP.enter) }
+    v.row_ix(i, ui.Box { h: .Fixed(44.0), gap: 9.0, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0 }, style: v.style(bg) }) { mut v =>
+        v.on_click(.OpenSite { id: s.id })
+        v.describe(0, "Connect to ${s.title()}")
+        poraui.pora_icon(mut v, "icon", site_icon(s.protocol), 16.0, if open { t.success } else { t.muted }, "")
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("title", fit(s.title(), 116.0, 13.0), v.style(face(t, 13.0, ui.FACE_MEDIUM, t.foreground)))
+            v.text("sub", fit(s.subtitle(), 104.0, 11.0), v.style(face(t, 11.0, ui.FACE_REGULAR, t.muted)))
+        }
+        icon_button(mut v, "edit", "Edit ${s.title()}", .Pencil, t, false, .EditSite { id: s.id })
+    }
+}
+
+priv fn edit_row(m: Model, mut v: ui.View<Msg>, e: Edit) {
+    let t = m.theme
+    let busy = e.stage != .Open
+    let state = match e.stage {
+        .Fetching => "Downloading…"
+        .Checking => "Checking the server…"
+        .Sending => "Uploading…"
+        .Open => if e.unsent() { "Not uploaded" } else { e.login.site.title() }
+    }
+    let tint = if busy { t.accent } else if e.unsent() { t.warning } else { t.muted }
+    v.row_ix(e.id, ui.Box { h: .Fixed(44.0), gap: 9.0, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0 }, style: v.style(ui.Style { radius: 9.0, hover_bg: .Some(poraui.ink(t.fill_hover)) }) }) { mut v =>
+        v.on_click(.EditRow { edit: e.id })
+        v.describe(0, if e.unsent() { "Upload the changes to ${e.name}" } else { "Open ${e.name} in the editor" })
+        poraui.pora_icon(mut v, "icon", .SquarePen, 16.0, tint, "")
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("title", fit(e.name, 116.0, 13.0), v.style(face(t, 13.0, ui.FACE_MEDIUM, t.foreground)))
+            v.text("sub", fit(state, 112.0, 11.0), v.style(face(t, 11.0, ui.FACE_REGULAR, if e.unsent() && !busy { t.warning } else { t.muted })))
+        }
+        icon_button(mut v, "stop", "Stop editing ${e.name}", .X, t, busy, .StopEdit { edit: e.id })
+    }
+}
+
+priv fn welcome(m: Model, mut v: ui.View<Msg>) {
+    let t = m.theme
+    let over = m.finder is .Some(_)
+    let look = ui.Style { bg: .Some(poraui.ink(t.surface)), radius: 14.0, border_w: 1.0, border: .Some(poraui.ink(if over { t.accent } else { t.border })) }
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+        poraui.empty_state(mut v, "empty", t, poraui.EmptyState {
+            title: "Connect to a server"
+            description: "Browse FTP, FTPS, SFTP, S3 and WebDAV next to the files on this Mac, and drag between them."
+            icon: .Some(.ArrowLeftRight), width: .Fixed(420.0)
+        }) { mut v =>
+            poraui.button(mut v, "new", "New connection", t, poraui.Button { icon: .Some(.Plus) }, .Do { action: .Connect })
+        }
+    }
+}
+
+// Tabs
+
+priv fn tab_strip(m: Model, mut v: ui.View<Msg>) {
+    let t = m.theme
+    let w = m.tab_width()
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), gap: 6.0, pad: ui.Insets { bottom: 8.0 }, align: .Center }) { mut v =>
+        for i in 0..m.tabs.len() {
+            let tab = m.tabs[i]
+            let on = i == m.active
+            let look = ui.Style {
+                radius: 9.0
+                bg: .Some(if on { poraui.ink(t.surface) } else { ui.Color.clear() })
+                hover_bg: .Some(poraui.ink(if on { t.surface } else { t.fill_hover }))
+                border_w: 1.0, border: .Some(if on { poraui.ink(t.border) } else { ui.Color.clear() })
+                transition: .Curve(motion.SNAP.enter)
+            }
+            v.row_ix(tab.id, ui.Box { w: .Fixed(w), h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: 11.0, right: 4.0 }, style: v.style(look) }) { mut v =>
+                v.on_click(.SelectTab { index: i })
+                v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), tab.login.site.title())
+                let dot = match tab.phase {
+                    .Ready => t.success
+                    .Connecting => t.warning
+                    .Broken => t.danger
+                }
+                v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(poraui.ink(dot)), corners: .Capsule }) })
+                v.text("title", fit(tab.login.site.title(), w - 64.0, 13.0), v.style(face(t, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if on { t.foreground } else { t.muted })))
+                v.spacer("space", .Fill, .Hug)
+                poraui.close_button(mut v, "close", "Close ${tab.login.site.title()}", t, .CloseTab { index: i })
+            }
+            v.on_input { move e =>
+                if e.kind is .Down { button: .Middle, .. } { return .Send(.CloseTab { index: i }) }
+                .Pass
+            }
+        }
+        icon_button(mut v, "add", "New connection", .Plus, t, false, .Do { action: .Connect })
+    }
+}
+
+// Panes
+
+priv fn side_key(side: Side) -> str { if side == .Local { "local" } else { "remote" } }
+
+priv fn pane_view(m: Model, mut v: ui.View<Msg>, side: Side) {
+    let t = m.theme
+    let tab = m.tab() ?? { return }
+    let pane = tab.panes[side.ix()]
+    let r = m.pane_rect(side)
+    let aim = m.aim()
+    let target = false
+    if aim is .Some(a) { target = a.ok && a.side == side && a.folder is .None }
+    let focused = tab.focus == side
+    let edge = if target { t.accent } else if focused { t.focus } else { t.border }
+    let look = ui.Style {
+        bg: .Some(poraui.ink(if target { t.soft(.Accent, false) } else { t.surface }))
+        radius: 14.0, border_w: if target { 2.0 } else { 1.0 }
+        border: .Some(poraui.ink(if target || !focused { edge } else { poraui.core.soft_mix(edge, 0.55) }))
+        clip_children: true, transition: .Curve(motion.SNAP.enter)
+    }
+    v.col(side_key(side), ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(look) }) { mut v =>
+        pane_head(m, mut v, side, tab, pane, r.w)
+        columns(m, mut v, side, pane, r.w)
+        v.stack("area", ui.Box { h: .Fixed(m.rows_height()) }) { mut v => pane_body(m, mut v, side, tab, pane, r.w) }
+        v.on_input { move e => pane_input(m, side, e) }
+        pane_foot(m, mut v, side, pane)
+    }
+}
+
+priv fn pane_head(m: Model, mut v: ui.View<Msg>, side: Side, tab: Tab, pane: Pane, w: f32) {
+    let t = m.theme
+    let ready = side == .Local || tab.phase == .Ready
+    v.col("head", ui.Box { h: .Fixed(HEAD_H), gap: 6.0, pad: ui.Insets { left: 12.0, right: 8.0, top: 8.0 } }) { mut v =>
+        v.row("tools", ui.Box { h: .Fixed(36.0), gap: 4.0, align: .Center }) { mut v =>
+            poraui.pora_icon(mut v, "icon", if side == .Local { .Laptop } else { site_icon(tab.login.site.protocol) }, 16.0, t.muted, "")
+            v.spacer("s", .Fixed(3.0), .Hug)
+            let name = if side == .Local { "This Mac" } else { tab.login.site.title() }
+            v.text("name", fit(name, w - 330.0, 14.0), v.style(face(t, 14.0, ui.FACE_SEMIBOLD, t.foreground)))
+            if side == .Remote && (tab.login.site.protocol == .Ftp || tab.login.site.protocol == .DavPlain) {
+                v.spacer("s2", .Fixed(4.0), .Hug)
+                poraui.chip(mut v, "plain", "Not encrypted", t, poraui.Chip { color: .Warning, size: .Sm })
+            }
+            v.spacer("space", .Fill, .Hug)
+            poraui.input(mut v, "filter", "Filter", pane.filter, t, poraui.Input { width: .Fixed(130.0), size: .Sm, secondary: true, icon: .Some(.Search), clearable: true }) { move value => .Filter { side, value } }
+            icon_button(mut v, "mkdir", "New folder", .FolderPlus, t, !ready, .NewFolder { side })
+            icon_button(mut v, "refresh", "Refresh", .RefreshCw, t, !ready, .Reload { side })
+        }
+        v.row("path", ui.Box { h: .Fixed(28.0), gap: 1.0, align: .Center }) { mut v => crumbs(m, mut v, side, pane, w - 20.0, ready) }
+    }
+}
+
+priv fn crumbs(m: Model, mut v: ui.View<Msg>, side: Side, pane: Pane, w: f32, ready: bool) {
+    let t = m.theme
+    icon_button(mut v, "up", "Go to parent folder", .ArrowUp, t, !ready || pane.path == "/", .Go { side, path: parent_path(pane.path) })
+    let names: Vec<str> = ["/"]
+    let paths: Vec<str> = ["/"]
+    let at = ""
+    for part in pane.path.split("/") {
+        if part.len == 0 { continue }
+        at.push("/")
+        at.push(part)
+        names.push(part.clone())
+        paths.push(at.clone())
+    }
+    // Keep the deepest folders when the path is wider than the pane.
+    let first = names.len() - 1
+    let used = names[first].len.to_f32() * 7.2 + 60.0
+    while first > 0 {
+        let next = std.num.min(names[first - 1].len, 24).to_f32() * 7.2 + 22.0
+        if used + next > w { break }
+        used += next
+        first -= 1
+    }
+    if first > 0 { v.text("more", "…", v.style(face(t, 13.0, ui.FACE_REGULAR, t.muted))) }
+    for i in first..names.len() {
+        let last = i + 1 == names.len()
+        let look = ui.Style {
+            pad: ui.Insets { left: 5.0, right: 5.0, top: 3.0, bottom: 3.0 }, radius: 6.0
+            hover_bg: .Some(poraui.ink(t.fill_hover)), ..face(t, 13.0, if last { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if last { t.foreground } else { t.muted })
+        }
+        v.row_ix(i, ui.Box { w: .Hug, align: .Center }) { mut v =>
+            v.text("name", fit(names[i], if last { w - 60.0 } else { 170.0 }, 13.0), v.style(look))
+            v.on_click(.Go { side, path: paths[i].clone() })
+            v.describe(0, "Open ${paths[i]}")
+            if !last && i > 0 { v.text("sep", "/", v.style(face(t, 12.0, ui.FACE_REGULAR, t.separator))) }
+        }
+    }
+}
+
+priv const SIZE_W: f32 = 74.0
+priv const DATE_W: f32 = 138.0
+
+priv fn show_dates(w: f32) -> bool { w > 420.0 }
+
+priv fn columns(m: Model, mut v: ui.View<Msg>, side: Side, pane: Pane, w: f32) {
+    let t = m.theme
+    v.row("columns", ui.Box { h: .Fixed(COLS_H), align: .Center, pad: ui.Insets { left: 14.0, right: 14.0 } }) { mut v =>
+        for c in [Column.Name, .Size, .Modified] {
+            if c == .Modified && !show_dates(w) { continue }
+            let on = pane.sort == c
+            let label = match c {
+                .Name => "Name"
+                .Size => "Size"
+                .Modified => "Modified"
+            }
+            let width: ui.Sizing = match c {
+                .Name => .Fill
+                .Size => .Fixed(SIZE_W)
+                .Modified => .Fixed(DATE_W)
+            }
+            v.row(label, ui.Box { w: width, h: .Fill, gap: 3.0, align: .Center, justify: if c == .Name { .Start } else { .End } }) { mut v =>
+                v.on_click(.Order { side, column: c })
+                v.describe(if on { ui.SELECTED } else { 0 }, "Sort by $label")
+                v.text("label", label, v.style(face(t, 11.0, ui.FACE_MEDIUM, if on { t.foreground } else { t.muted })))
+                if on { poraui.pora_icon(mut v, "order", if pane.descending { .ChevronDown } else { .ChevronUp }, 11.0, t.muted, "") }
+            }
+        }
+    }
+}
+
+priv fn entry_icon(e: Entry) -> poraui.theme.IconName {
+    if e.link { return .Link }
+    if e.dir { return .Folder }
+    let dot = e.name.rfind(".") catch { _ => return .File }
+    match std.text.ascii_lower_str(e.name[dot + 1..e.name.len].clone()) {
+        "png" => .Image
+        "jpg" => .Image
+        "jpeg" => .Image
+        "gif" => .Image
+        "webp" => .Image
+        "svg" => .Image
+        "heic" => .Image
+        "mp4" => .Film
+        "mov" => .Film
+        "mkv" => .Film
+        "zip" => .Archive
+        "gz" => .Archive
+        "tgz" => .Archive
+        "tar" => .Archive
+        "xz" => .Archive
+        "7z" => .Archive
+        "html" => .FileCode
+        "css" => .FileCode
+        "js" => .FileCode
+        "ts" => .FileCode
+        "json" => .FileCode
+        "py" => .FileCode
+        "c" => .FileCode
+        "blood" => .FileCode
+        "sh" => .Terminal
+        "sql" => .Database
+        "db" => .Database
+        "txt" => .FileText
+        "md" => .FileText
+        "log" => .FileText
+        "pdf" => .FileText
+        _ => .File
+    }
+}
+
+priv fn pane_body(m: Model, mut v: ui.View<Msg>, side: Side, tab: Tab, pane: Pane, w: f32) {
+    let t = m.theme
+    let h = m.rows_height()
+    if pane.fault is .Some(f) { return fault_view(m, mut v, side, tab, f, h) }
+    if side == .Remote && tab.phase == .Connecting {
+        v.col("wait", ui.Box { h: .Fixed(h), align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+            poraui.spinner(mut v, "spin", "Connecting", t, .Accent, 24.0)
+            poraui.text(mut v, "text", "Connecting to ${tab.login.site.title()}${if tab.login.site.ssm { " through AWS" } else { "" }}…", t, poraui.Text { size: t.font_sm, muted: true })
+        }
+        return
+    }
+    if pane.rows.len() == 0 {
+        v.col("empty", ui.Box { h: .Fixed(h), align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            if pane.waiting != 0 {
+                poraui.spinner(mut v, "spin", "Loading", t, .Accent, 22.0)
+            } else {
+                let title = if pane.filter.len > 0 { "Nothing matches “${pane.filter}”" } else { "This folder is empty" }
+                poraui.pora_icon(mut v, "icon", if pane.filter.len > 0 { .Search } else { .FolderOpen }, 26.0, t.muted, "")
+                poraui.text(mut v, "title", title, t, poraui.Text { size: t.font_sm, face: ui.FACE_MEDIUM })
+                if pane.filter.len == 0 { poraui.text(mut v, "hint", if side == .Remote { "Drop files here to upload them." } else { "Drop files here to download them." }, t, poraui.Text { size: t.font_sm, muted: true }) }
+            }
+        }
+        return
+    }
+    let n = pane.rows.len()
+    let anchor = std.num.min(n - 1, (pane.offset / ROW_H).to_u64())
+    let count = (h / ROW_H).to_u64() + 2
+    let first = if anchor > 0 { anchor - 1 } else { 0 }
+    let end = std.num.min(n, anchor + count + 1)
+    v.stack("body", ui.Box { h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fixed(std.f32.min(h, n.to_f32() * ROW_H)) }, ui.ListAt { first, end, anchor, top: anchor.to_f32() * ROW_H - pane.offset, sticky: .None, count: n }) { mut v =>
+            for i in first..end { entry_row(m, mut v, side, pane, i, w) }
+        }
+        let total = n.to_f32() * ROW_H
+        if total > h {
+            let bar = std.f32.max(28.0, h * h / total)
+            let y = (h - bar) * pane.offset / (total - h)
+            v.row("scrollbar", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { right: 3.0, top: y }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+                v.decorative()
+                v.rect("thumb", ui.Box { w: .Fixed(5.0), h: .Fixed(bar), style: v.style(ui.Style { bg: .Some(poraui.ink(t.scrollbar)), corners: .Capsule }) })
+            }
+        }
+    }
+}
+
+priv fn entry_row(m: Model, mut v: ui.View<Msg>, side: Side, pane: Pane, i: u64, w: f32) {
+    let t = m.theme
+    let e = pane.row(i) ?? { return }
+    let on = pane.picked.contains(e.name)
+    let active = if m.tab() is .Some(tab) { tab.focus == side } else { false }
+    let aimed = false
+    if m.aim() is .Some(a) { aimed = a.ok && a.side == side && a.folder == .Some(i) }
+    let dragging = m.drag is .Some(_)
+    let look = ui.Style {
+        radius: 7.0
+        bg: .Some(if aimed { poraui.ink(t.accent) } else if on { poraui.ink(if !active { t.fill_hover } else if t.is_dark() { t.soft(.Accent, true) } else { poraui.core.soft_mix(t.accent, 0.35) }) } else { ui.Color.clear() })
+        hover_bg: if on || aimed || dragging { .None } else { .Some(poraui.ink(t.fill)) }
+    }
+    let ink = if aimed { t.accent_foreground } else { t.foreground }
+    let dim = if aimed { t.accent_foreground } else { t.muted }
+    v.row_ix(i, ui.Box { h: .Fixed(ROW_H), pad: ui.Insets { left: 6.0, right: 6.0, top: 1.0, bottom: 1.0 } }) { mut v =>
+        v.row("cell", ui.Box { h: .Fill, gap: 9.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0 }, style: v.style(look) }) { mut v =>
+            v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), e.name)
+            poraui.pora_icon(mut v, "icon", entry_icon(e), 15.0, if aimed { t.accent_foreground } else if e.dir { t.accent } else { t.muted }, "")
+            let room = w - 74.0 - SIZE_W - (if show_dates(w) { DATE_W } else { 0.0 })
+            v.text_box("name", fit(e.name, room, 13.0), .Fill, .Hug, v.style(face(t, 13.0, ui.FACE_REGULAR, ink)))
+            let right = ui.Style { text_align: .Some(.Right), ..face(t, 12.0, ui.FACE_REGULAR, dim) }
+            v.text_box("size", if e.dir { "–" } else { size_text(e.size) }, .Fixed(SIZE_W - 9.0), .Hug, v.style(right))
+            if show_dates(w) { v.text_box("date", time_text(e.modified), .Fixed(DATE_W - 9.0), .Hug, v.style(right)) }
+        }
+    }
+}
+
+/// Pointer input for a whole pane. It belongs to the pane and not to its rows, because a drag has
+/// to survive the list being scrolled or refreshed underneath it.
+priv fn pane_input(m: Model, side: Side, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = e.rect.x + e.x
+    let y = e.rect.y + e.y
+    let dragging = m.drag is .Some(_)
+    match e.kind {
+        .Down { button: .Left, clicks } => match m.row_at(side, y) {
+            .Some(row) => .Send(.Press { side, row, x, y, mods: e.mods, clicks })
+            .None => .Send(.Blank { side })
+        }
+        .Down { button: .Right, .. } => .Send(.Context { side, row: m.row_at(side, y), x, y })
+        .Move => if dragging { .Send(.Drag { x, y }) } else { .Pass }
+        .Up { .. } => if dragging { .Send(.Drop) } else { .Pass }
+        .Cancel => if dragging { .Send(.DragEnd) } else { .Pass }
+        .Wheel { dy, .. } => .Send(.Scroll { side, dy })
+        _ => .Pass
+    }
+}
+
+priv fn fault_view(m: Model, mut v: ui.View<Msg>, side: Side, tab: Tab, f: Fault, h: f32) {
+    let t = m.theme
+    let icon: poraui.theme.IconName = match f.kind {
+        .Auth => .Lock
+        .HostNew => .ShieldCheck
+        .HostChanged => .TriangleAlert
+        .Certificate => .Shield
+        .Offline => .Unlink
+        _ => .CircleAlert
+    }
+    let title = match f.kind {
+        .Auth => "Sign-in failed"
+        .HostNew => "Is this the right server?"
+        .HostChanged => "The server's identity has changed"
+        .Certificate => "The connection is not secure"
+        .Offline => "Could not reach the server"
+        .Denied => "Access denied"
+        .Missing => "Folder not found"
+        _ => "Something went wrong"
+    }
+    let danger = f.kind == .HostChanged || f.kind == .Certificate
+    v.col("fault", ui.Box { h: .Fixed(h), align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets { left: 24.0, right: 24.0 } }) { mut v =>
+        poraui.pora_icon(mut v, "icon", icon, 28.0, if danger { t.danger } else { t.muted }, "")
+        poraui.text(mut v, "title", title, t, poraui.Text { size: 15.0, face: ui.FACE_SEMIBOLD })
+        v.col("message", ui.Box { w: .Fixed(360.0) }) { mut v =>
+            poraui.text(mut v, "text", f.message, t, poraui.Text { size: t.font_sm, muted: true, width: .Fill, align: .Center })
+        }
+        if f.detail.len > 0 { poraui.code(mut v, "key", f.detail, t) }
+        if f.kind == .HostNew {
+            v.col("ask", ui.Box { w: .Fixed(360.0) }) { mut v =>
+                poraui.text(mut v, "text", "Compare this fingerprint with one from the server's owner. Stow will remember it.", t, poraui.Text { size: t.font_sm, muted: true, width: .Fill, align: .Center })
+            }
+        }
+        if f.kind == .HostChanged {
+            v.col("ask", ui.Box { w: .Fixed(360.0) }) { mut v =>
+                poraui.text(mut v, "text", "Someone may be intercepting the connection. If the server was reinstalled, remove its line from Stow's known_hosts file and connect again.", t, poraui.Text { size: t.font_sm, muted: true, width: .Fill, align: .Center })
+            }
+        }
+        v.row("actions", ui.Box { w: .Hug, gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            if side == .Remote && tab.phase == .Broken {
+                poraui.button(mut v, "edit", "Edit connection", t, poraui.Button { variant: .Tertiary, size: .Sm }, .EditSite { id: tab.login.site.id })
+                if f.kind == .HostNew {
+                    poraui.button(mut v, "trust", "Trust and connect", t, poraui.Button { size: .Sm }, .Trust)
+                } else {
+                    poraui.button(mut v, "retry", "Try again", t, poraui.Button { size: .Sm }, .Pick { action: .Reconnect })
+                }
+            } else {
+                let pane = tab.panes[side.ix()]
+                poraui.button(mut v, "back", "Go to parent folder", t, poraui.Button { variant: .Tertiary, size: .Sm }, .Go { side, path: parent_path(pane.path) })
+                poraui.button(mut v, "retry", "Try again", t, poraui.Button { size: .Sm }, .Go { side, path: pane.path.clone() })
+            }
+        }
+    }
+}
+
+priv fn pane_foot(m: Model, mut v: ui.View<Msg>, side: Side, pane: Pane) {
+    let t = m.theme
+    let text = ""
+    if pane.picked.len() > 0 {
+        let bytes = 0u64
+        for e in pane.entries { if pane.picked.contains(e.name) { bytes += e.size } }
+        text = "${pane.picked.len()} of ${pane.rows.len()} selected"
+        if bytes > 0 { text.push(" · ${size_text(bytes)}") }
+    } else {
+        let n = pane.rows.len()
+        text = if pane.fault is .Some(_) || (n == 0 && pane.waiting != 0) { "" } else if n == 1 { "1 item" } else { "$n items" }
+    }
+    v.row("foot", ui.Box { h: .Fixed(FOOT_H), gap: 8.0, align: .Center, pad: ui.Insets { left: 14.0, right: 8.0 } }) { mut v =>
+        v.text("count", text, v.style(face(t, 11.0, ui.FACE_REGULAR, t.muted)))
+        if pane.waiting != 0 { poraui.spinner(mut v, "busy", "Loading", t, .Accent, 11.0) }
+        v.spacer("space", .Fill, .Hug)
+        if pane.picked.len() > 0 {
+            v.text("send", if side == .Local { "Upload →" } else { "← Download" }, v.style(ui.Style {
+                pad: ui.Insets { left: 7.0, right: 7.0, top: 2.0, bottom: 2.0 }, radius: 6.0
+                hover_bg: .Some(poraui.ink(t.soft(.Accent, false))), ..face(t, 11.0, ui.FACE_MEDIUM, t.accent)
+            }))
+            v.on_click(.SendSide { side })
+        }
+    }
+}
+
+// Transfers
+
+priv fn queue_view(m: Model, mut v: ui.View<Msg>) {
+    let t = m.theme
+    let look = ui.Style { bg: .Some(poraui.ink(t.surface)), radius: 14.0, border_w: 1.0, border: .Some(poraui.ink(t.border)), clip_children: true }
+    let busy = m.busy()
+    let bytes = 0u64
+    let moved = 0u64
+    let rate = 0.0f64
+    let failed = 0u64
+    for x in m.transfers {
+        if x.stage == .Running || x.stage == .Queued {
+            bytes += x.bytes
+            moved += x.moved
+        }
+        if x.stage == .Running { rate += x.rate }
+        if x.stage == .Failed { failed += 1 }
+    }
+    v.col("queue", ui.Box { h: .Fixed(m.queue_height()), style: v.style(look) }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(QUEUE_BAR_H), gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, right: 8.0 } }) { mut v =>
+            v.text("title", "Transfers", v.style(face(t, 13.0, ui.FACE_SEMIBOLD, t.foreground)))
+            let status = if busy > 0 { "$busy active · ${size_text(rate.to_u64())}/s" }
+                else if m.transfers.len() == 0 { "Drag files between the panes to copy them" }
+                else if failed > 0 { "$failed failed" } else { "All done" }
+            v.text("status", status, v.style(face(t, 12.0, ui.FACE_REGULAR, if failed > 0 && busy == 0 { t.danger } else { t.muted })))
+            v.spacer("space", .Fill, .Hug)
+            if busy > 0 && !m.queue_open {
+                meter(mut v, t, "All transfers", fraction(moved, bytes))
+            }
+            if m.transfers.len() > busy { poraui.button(mut v, "clear", "Clear finished", t, poraui.Button { variant: .Ghost, size: .Sm, radius: .Md }, .Pick { action: .ClearFinished }) }
+            icon_button(mut v, "toggle", if m.queue_open { "Hide transfers" } else { "Show transfers" }, if m.queue_open { .ChevronDown } else { .ChevronUp }, t, false, .Pick { action: .Queue })
+        }
+        if m.queue_open {
+            v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                if m.transfers.len() == 0 {
+                    v.row("none", ui.Box { h: .Fixed(QUEUE_ROW_H), align: .Center, justify: .Center }) { mut v =>
+                        poraui.text(mut v, "text", "Nothing here yet.", t, poraui.Text { size: t.font_sm, muted: true })
+                    }
+                }
+                // Newest first, so a transfer that was just started is in view.
+                for k in 0..m.transfers.len() { transfer_row(m, mut v, m.transfers[m.transfers.len() - 1 - k]) }
+            }
+        }
+    }
+}
+
+/// A bare progress bar: the row already carries the name and the numbers.
+priv fn meter(mut v: ui.View<Msg>, t: poraui.theme.Theme, label: str, part: f32) {
+    v.row("meter", ui.Box { w: .Fixed(METER_W), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(poraui.ink(t.fill_hover)), corners: .Capsule, clip_children: true }) }) { mut v =>
+        v.describe(0, "$label, ${(part * 100.0).to_u64()} percent")
+        v.rect("done", ui.Box { w: .Fixed(METER_W * part), h: .Fill, style: v.style(ui.Style { bg: .Some(poraui.ink(t.accent)), corners: .Capsule }) })
+    }
+}
+
+priv fn fraction(moved: u64, bytes: u64) -> f32 {
+    if bytes == 0 { return 0.0 }
+    std.f32.clamp((moved.to_f64() / bytes.to_f64()).to_f32(), 0.0, 1.0)
+}
+
+pub fn left_text(bytes: u64, moved: u64, rate: f64) -> str {
+    if rate < 1.0 || moved >= bytes { return "" }
+    let s = ((bytes - moved).to_f64() / rate).to_u64() + 1
+    if s < 60 { "$s s left" } else if s < 3600 { "${s / 60} min left" } else { "${s / 3600} h ${s % 3600 / 60} min left" }
+}
+
+priv fn transfer_row(m: Model, mut v: ui.View<Msg>, x: Transfer) {
+    let t = m.theme
+    let up = x.work.to == .Remote
+    v.row_ix(x.id, ui.Box { h: .Fixed(QUEUE_ROW_H), gap: 11.0, align: .Center, pad: ui.Insets { left: 14.0, right: 10.0 } }) { mut v =>
+        let (icon, tint) = match x.stage {
+            .Done => (poraui.theme.IconName.CircleCheck, t.success)
+            .Failed => (poraui.theme.IconName.CircleAlert, t.danger)
+            .Cancelled => (poraui.theme.IconName.CircleMinus, t.muted)
+            _ => (if up { poraui.theme.IconName.Upload } else { poraui.theme.IconName.Download }, t.accent)
+        }
+        poraui.pora_icon(mut v, "icon", icon, 16.0, tint, "")
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("name", fit(x.name, 420.0, 13.0), v.style(face(t, 13.0, ui.FACE_MEDIUM, t.foreground)))
+            let place = if x.edit != 0 && !up { "from ${x.login.site.title()} · to edit it here" } else if up { "to ${x.login.site.title()} · ${parent_path(x.work.target)}" } else { "from ${x.login.site.title()} · to ${parent_path(x.work.target)}" }
+            let note = match x.stage {
+                .Failed => x.note.clone()
+                .Cancelled => "Cancelled"
+                .Queued => "Waiting · $place"
+                .Done => {
+                    let files = if x.work.dir { "${x.files} files · " } else { "" }
+                    let links = if x.skipped > 0 { " · ${x.skipped} links skipped" } else { "" }
+                    "$files${size_text(x.bytes)}$links · $place"
+                }
+                .Running => place
+            }
+            v.text("note", fit(note, 460.0, 11.0), v.style(face(t, 11.0, ui.FACE_REGULAR, if x.stage == .Failed { t.danger } else { t.muted })))
+        }
+        if x.stage == .Running {
+            let known = x.bytes > 0
+            let left = left_text(x.bytes, x.moved, x.rate)
+            let line = "${size_text(x.moved)} of ${size_text(x.bytes)} · ${size_text(x.rate.to_u64())}/s${if left.len > 0 { " · $left" } else { "" }}"
+            v.text_box("numbers", line, .Fixed(270.0), .Hug, v.style(ui.Style { text_align: .Some(.Right), ..face(t, 11.0, ui.FACE_REGULAR, t.muted) }))
+            meter(mut v, t, x.name, if known { fraction(x.moved, x.bytes) } else { 0.0 })
+        }
+        match x.stage {
+            .Queued => icon_button(mut v, "stop", "Cancel ${x.name}", .X, t, false, .Stop { transfer: x.id })
+            .Running => icon_button(mut v, "stop", "Cancel ${x.name}", .X, t, false, .Stop { transfer: x.id })
+            .Failed => icon_button(mut v, "retry", "Try ${x.name} again", .RotateCw, t, false, .Retry { transfer: x.id })
+            .Cancelled => icon_button(mut v, "retry", "Try ${x.name} again", .RotateCw, t, false, .Retry { transfer: x.id })
+            .Done => v.spacer("done", .Fixed(28.0), .Hug)
+        }
+    }
+}
+
+// Overlays
+
+/// The label that follows the pointer during a drag.
+priv fn ghost(m: Model, mut v: ui.View<Msg>) {
+    let t = m.theme
+    let d = m.drag ?? { return }
+    if !d.live || d.cargo.len() == 0 { return }
+    let aim = m.aim()
+    let ok = if aim is .Some(a) { a.ok } else { false }
+    let verb = ""
+    if aim is .Some(a) {
+        verb = if !a.ok { "" } else if a.side == d.side { "Move" } else if a.side == .Remote { "Upload" } else { "Download" }
+    }
+    let label = if d.cargo.len() == 1 { fit(d.cargo[0].name, 180.0, 13.0) } else { "${d.cargo.len()} items" }
+    v.col("ghost", ui.Box { h: .Fill, pad: ui.Insets { left: d.x + 12.0, top: d.y + 10.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.decorative()
+        let look = ui.Style {
+            bg: .Some(poraui.ink(t.overlay)), radius: 9.0, border_w: 1.0, border: .Some(poraui.ink(if ok { t.accent } else { t.border }))
+            shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.28
+        }
+        v.row("card", ui.Box { w: .Hug, h: .Fixed(34.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 11.0, right: 11.0 }, style: v.style(look) }) { mut v =>
+            poraui.pora_icon(mut v, "icon", if d.cargo.len() > 1 { .Files } else if d.cargo[0].dir { .Folder } else { .File }, 14.0, t.accent, "")
+            v.text("name", label, v.style(face(t, 13.0, ui.FACE_MEDIUM, t.foreground)))
+            if verb.len > 0 { v.text("verb", verb, v.style(face(t, 12.0, ui.FACE_REGULAR, t.accent))) }
+        }
+    }
+}
+
+priv fn menu_view(m: Model, mut v: ui.View<Msg>) {
+    let t = m.theme
+    let menu = m.menu ?? { return }
+    let tab = m.tab() ?? { return }
+    let picked = tab.panes[menu.side.ix()].picked.len()
+    let acts: Vec<Action> = []
+    let pane = tab.panes[menu.side.ix()]
+    // Opening a file would only transfer it, which the next entry already says.
+    if picked == 1 && pane.entries.any({ e => (e.dir || e.link) && pane.picked.contains(e.name) }) { acts.push(.Open) }
+    if picked > 0 { acts.push(.Transfer) }
+    if pane.entries.any({ e => !e.dir && pane.picked.contains(e.name) }) { acts.push(.Edit) }
+    if picked == 1 { acts.push(.Rename) }
+    acts.push(.NewFolder)
+    acts.push(.CopyPath)
+    if menu.side == .Local { acts.push(.Reveal) }
+    acts.push(.Refresh)
+    if picked > 0 { acts.push(.Delete) }
+    let h = acts.len().to_f32() * 32.0 + 14.0
+    poraui.popover(mut v, "menu", t, poraui.Popover { anchor: ui.Rect.new(menu.x, menu.y, 1.0, 1.0), width: 224.0, height: h, offset: 2.0, padding: 6.0 }, .CloseMenu) { mut v =>
+        v.col("items", ui.Box { gap: 0.0 }) { mut v =>
+            for a in acts {
+                let ink = if a == .Delete { t.danger } else { t.foreground }
+                let look = ui.Style { radius: 7.0, hover_bg: .Some(poraui.ink(if a == .Delete { t.soft(.Danger, false) } else { t.fill_hover })) }
+                v.row("$a", ui.Box { h: .Fixed(32.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 9.0, right: 9.0 }, style: v.style(look) }) { mut v =>
+                    v.on_click(.Pick { action: a })
+                    v.describe(0, a.label(menu.side))
+                    poraui.pora_icon(mut v, "icon", a.icon(menu.side), 14.0, if a == .Delete { t.danger } else { t.muted }, "")
+                    v.text("label", a.label(menu.side), v.style(face(t, 13.0, ui.FACE_REGULAR, ink)))
+                    v.spacer("space", .Fill, .Hug)
+                    v.text("keys", a.shortcut(), v.style(face(t, 11.0, ui.FACE_REGULAR, t.muted)))
+                }
+            }
+        }
+    }
+}
+
+priv fn dialogs(m: Model, mut v: ui.View<Msg>) {
+    let t = m.theme
+    match m.dialog {
+        .None => {}
+        .Connect { form } => connect_dialog(mut v, t, form, m.sites.find_index { s => s.id == form.id }.is_some())
+        .Name { naming } => {
+            let making = naming.from.len == 0
+            poraui.modal(mut v, "naming", if making { "New folder" } else { "Rename" }, t, poraui.Panel { width: 400.0, height: 210.0 }, .Dismiss) { mut v =>
+                poraui.input(mut v, "name", if making { "Folder name" } else { "New name" }, naming.value, t, poraui.Input { secondary: true, invalid: naming.error.len > 0 }) { move value => .NameText { value } }
+                if naming.error.len > 0 { poraui.field_error(mut v, "error", naming.error, t) }
+                v.key(.Enter, ui.Mods {}, .Confirm)
+                buttons(mut v, t, if making { "Create" } else { "Rename" }, .Confirm)
+            }
+        }
+        .Delete { side, items } => {
+            let what = if items.len() == 1 { "“${items[0].name}”" } else { "${items.len()} items" }
+            poraui.alert_dialog(mut v, "delete", t, poraui.AlertDialog {
+                title: if side == .Local { "Move $what to the Trash?" } else { "Delete $what?" }
+                detail: if side == .Local { "You can put it back from the Trash." } else { "The server deletes this at once, folders with everything in them. It cannot be undone." }
+                confirm: if side == .Local { "Move to Trash" } else { "Delete" }
+            }, .Dismiss, .Confirm)
+        }
+        .Upload { edit } => {
+            let e = m.edits.find({ e => e.id == edit }) ?? { return }
+            let place = "${e.login.site.title()} · ${parent_path(e.path)}"
+            let name = fit(e.name, 220.0, 14.0)
+            poraui.alert_dialog(mut v, "upload", t, poraui.AlertDialog {
+                title: match e.doubt {
+                    .None => "Upload “$name”?"
+                    .Changed => "Replace the newer “$name”?"
+                    .Gone => "Upload “$name” again?"
+                }
+                detail: match e.doubt {
+                    .None => "You saved changes in ${app_name(m.editor)}. Uploading replaces the file on $place."
+                    .Changed => "The file on the server has changed since you opened it. Uploading overwrites those changes on $place."
+                    .Gone => "The file is no longer on the server. Uploading puts it back on $place."
+                }
+                confirm: if e.doubt == .Changed { "Replace" } else { "Upload" }, cancel: "Not now", destructive: e.doubt == .Changed
+            }, .Dismiss, .Confirm)
+        }
+        .Abandon { edit } => {
+            let e = m.edits.find({ e => e.id == edit }) ?? { return }
+            poraui.alert_dialog(mut v, "abandon", t, poraui.AlertDialog {
+                title: "Stop editing “${fit(e.name, 220.0, 14.0)}”?", detail: "The changes you saved were not uploaded. The edited copy goes to the Trash.", confirm: "Stop editing"
+            }, .Dismiss, .Confirm)
+        }
+        .Leave => poraui.alert_dialog(mut v, "leave", t, poraui.AlertDialog {
+            title: "Quit without uploading?", detail: "Some files you edited were not uploaded. The edited copies go to the Trash.", confirm: "Quit"
+        }, .Dismiss, .Confirm)
+        .Forget { .. } => poraui.alert_dialog(mut v, "forget", t, poraui.AlertDialog {
+            title: "Remove this site?", detail: "Its settings and the saved password are deleted from this Mac. Nothing on the server changes.", confirm: "Remove"
+        }, .Dismiss, .Confirm)
+        .Clash { clash } => {
+            let one = clash.names.len() == 1
+            let folder = false
+            for c in clash.batch.cargo { if c.dir && clash.names.contains(c.name) { folder = true } }
+            poraui.modal(mut v, "clash", if one { "“${fit(clash.names[0], 240.0, 14.0)}” already exists" } else { "${clash.names.len()} items already exist" }, t, poraui.Panel { width: 470.0, height: 200.0 }, .Dismiss) { mut v =>
+                poraui.text(mut v, "text", if folder { "In ${clash.batch.dir}. Replacing a folder merges it: files with the same name are overwritten, others stay." } else { "In ${clash.batch.dir}. Replacing cannot be undone." }, t, poraui.Text { size: t.font_sm, muted: true, width: .Fill })
+                v.row("foot", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                    poraui.button(mut v, "cancel", "Cancel", t, poraui.Button { variant: .Ghost }, .Dismiss)
+                    v.spacer("space", .Fill, .Hug)
+                    if clash.batch.cargo.len() > clash.names.len() { poraui.button(mut v, "skip", "Skip", t, poraui.Button { variant: .Tertiary }, .Settle { choice: .Skip }) }
+                    poraui.button(mut v, "both", "Keep both", t, poraui.Button { variant: .Tertiary }, .Settle { choice: .KeepBoth })
+                    poraui.button(mut v, "replace", "Replace", t, poraui.Button {}, .Settle { choice: .Replace })
+                }
+            }
+        }
+        .Palette => poraui.command_palette(mut v, "palette", m.palette, t, poraui.Picker { width: 480.0, rows: 9, row_height: 38.0 }) { move event => .Command { event } }
+    }
+}
+
+priv fn buttons(mut v: ui.View<Msg>, t: poraui.theme.Theme, label: str, move msg: Msg) {
+    v.row("foot", ui.Box { gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+        v.spacer("space", .Fill, .Hug)
+        poraui.button(mut v, "cancel", "Cancel", t, poraui.Button { variant: .Tertiary }, .Dismiss)
+        poraui.button(mut v, "ok", label, t, poraui.Button {}, move msg)
+    }
+}
+
+priv fn entry_field(mut v: ui.View<Msg>, t: poraui.theme.Theme, key: str, title: str, hint: str, value: str, w: ui.Sizing, field: Field) {
+    v.col(key, ui.Box { w, gap: 5.0 }) { mut v =>
+        poraui.text(mut v, "label", title, t, poraui.Text { size: t.font_sm, face: ui.FACE_MEDIUM })
+        poraui.input(mut v, "input", hint, value, t, poraui.Input { secondary: true }) { move text => .FormText { field, value: text } }
+    }
+}
+
+priv fn secret_field(mut v: ui.View<Msg>, t: poraui.theme.Theme, title: str, s: Secret) {
+    v.col("secret", ui.Box { gap: 5.0 }) { mut v =>
+        poraui.text(mut v, "label", title, t, poraui.Text { size: t.font_sm, face: ui.FACE_MEDIUM })
+        v.row("line", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            if s.shown {
+                poraui.input(mut v, "input", "", s.text, t, poraui.Input { secondary: true }) { move value => .FormText { field: .Secret, value } }
+            } else {
+                let look = ui.Style {
+                    bg: .Some(poraui.ink(t.default)), radius: t.field_radius, pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 8.0 }
+                    caret_ink: .Some(poraui.ink(t.foreground)), ..face(t, 14.0, ui.FACE_REGULAR, if s.text.len == 0 { t.field_placeholder } else { t.field_foreground })
+                }
+                v.text_field("mask", title, s.mask, ui.FieldSpec { h: .Fixed(36.0), style: v.style(look) }) { move change => .FormSecret { change } }
+            }
+            icon_button(mut v, "show", if s.shown { "Hide" } else { "Show" }, if s.shown { .EyeOff } else { .Eye }, t, false, .FormShow)
+        }
+    }
+}
+
+priv fn connect_dialog(mut v: ui.View<Msg>, t: poraui.theme.Theme, f: Form, saved: bool) {
+    let s = f.site
+    let kinds = [Protocol.Sftp, .Ftp, .Ftps, .S3, .Dav]
+    let on = match s.protocol {
+        .Sftp => 0u64
+        .Ftp => 1
+        .Ftps => 2
+        .FtpsImplicit => 2
+        .S3 => 3
+        .Dav => 4
+        .DavPlain => 4
+    }
+    poraui.modal(mut v, "connect", if f.id == 0 { "New connection" } else { "Edit connection" }, t, poraui.Panel { width: 520.0, height: 560.0, gap: 13.0 }, .Dismiss) { mut v =>
+        let items = [poraui.Item { key: "$p", label: p.label() } for p in kinds]
+        poraui.tabs(mut v, "protocol", items.view_of(), on, t, poraui.Tabs { item_width: 90.0 }) { n => .FormProtocol { protocol: kinds[n.index] } }
+        if s.protocol == .S3 {
+            v.row("server", ui.Box { gap: 10.0 }) { mut v =>
+                entry_field(mut v, t, "host", "Endpoint", "Amazon S3, or your provider's address", s.host, .Fill, .Host)
+                entry_field(mut v, t, "zone", "Region", "us-east-1", s.aws_region, .Fixed(130.0), .Zone)
+            }
+            entry_field(mut v, t, "user", "Access key ID", "", s.user, .Fill, .User)
+            secret_field(mut v, t, "Secret access key", f.secret)
+            v.row("more", ui.Box { gap: 10.0 }) { mut v =>
+                entry_field(mut v, t, "bucket", "Bucket", "All buckets", s.bucket, .Fill, .Bucket)
+                entry_field(mut v, t, "name", "Name", "Optional", s.name, .Fill, .Name)
+            }
+            poraui.switch(mut v, "virtual", "Put the bucket name in the host name", s.virtual_host, t, poraui.Choice {}, .FormVirtual)
+        } else {
+            let tunnel = s.protocol == .Sftp && s.ssm
+            v.row("server", ui.Box { gap: 10.0 }) { mut v =>
+                let (title, hint) = if tunnel { ("Instance ID", "i-0123456789abcdef0") } else { ("Server", "example.com, or paste a full address") }
+                entry_field(mut v, t, "host", title, hint, s.host, .Fill, .Host)
+                entry_field(mut v, t, "port", "Port", "${s.protocol.default_port()}", f.port, .Fixed(90.0), .Port)
+            }
+            if tunnel {
+                v.row("aws", ui.Box { gap: 10.0 }) { mut v =>
+                    entry_field(mut v, t, "profile", "AWS profile", "default", s.aws_profile, .Fill, .Profile)
+                    entry_field(mut v, t, "zone", "Region", "The profile's own", s.aws_region, .Fill, .Zone)
+                }
+            }
+            entry_field(mut v, t, "user", "User name", if s.protocol == .Sftp { "" } else { "Anonymous" }, s.user, .Fill, .User)
+            if !tunnel || s.key_file.len > 0 { secret_field(mut v, t, if s.key_file.len > 0 { "Key passphrase" } else { "Password" }, f.secret) }
+            if s.protocol == .Sftp {
+                v.row("key", ui.Box { gap: 6.0, align: .End }) { mut v =>
+                    entry_field(mut v, t, "file", "Private key", if tunnel { "None: use a temporary key" } else { "None: use the password or the SSH agent" }, s.key_file, .Fill, .KeyFile)
+                    poraui.button(mut v, "choose", "Choose…", t, poraui.Button { variant: .Tertiary }, .FormKey)
+                }
+            }
+            v.row("more", ui.Box { gap: 10.0 }) { mut v =>
+                entry_field(mut v, t, "path", "Start in", if s.protocol.is_dav() { "Such as /remote.php/webdav" } else { "Home folder" }, s.path, .Fill, .Path)
+                entry_field(mut v, t, "name", "Name", "Optional", s.name, .Fill, .Name)
+            }
+            if s.protocol == .Sftp { poraui.switch(mut v, "ssm", "Connect through AWS Session Manager", s.ssm, t, poraui.Choice {}, .FormSsm) }
+            if s.protocol == .Ftps || s.protocol == .FtpsImplicit {
+                poraui.switch(mut v, "implicit", "Implicit TLS on port 990", s.protocol == .FtpsImplicit, t, poraui.Choice {}, .FormImplicit)
+            }
+            if s.protocol.is_dav() {
+                poraui.switch(mut v, "http", "Connect without encryption (HTTP)", s.protocol == .DavPlain, t, poraui.Choice { color: .Warning }, .FormPlain)
+            }
+            if s.protocol == .Ftps || s.protocol == .FtpsImplicit || s.protocol == .Dav {
+                poraui.switch(mut v, "tls", "Accept a certificate that is not trusted", s.insecure_tls, t, poraui.Choice { color: .Warning }, .FormTls)
+            }
+        }
+        if s.protocol == .Ftp { poraui.text(mut v, "plain", "FTP sends the password and files unencrypted. Prefer SFTP or FTPS.", t, poraui.Text { size: t.font_xs, muted: true, width: .Fill }) }
+        if s.protocol == .DavPlain { poraui.text(mut v, "plain", "HTTP sends files unencrypted, and often the password too.", t, poraui.Text { size: t.font_xs, muted: true, width: .Fill }) }
+        if f.error.len > 0 { poraui.field_error(mut v, "error", f.error, t) }
+        v.key(.Enter, ui.Mods {}, .Submit { save: true })
+        v.row("foot", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            if saved {
+                poraui.button(mut v, "forget", "Remove", t, poraui.Button { variant: .DangerSoft }, .ForgetSite { id: f.id })
+            } else {
+                poraui.button(mut v, "cancel", "Cancel", t, poraui.Button { variant: .Ghost }, .Dismiss)
+            }
+            v.spacer("space", .Fill, .Hug)
+            poraui.button(mut v, "once", "Connect without saving", t, poraui.Button { variant: .Tertiary }, .Submit { save: false })
+            poraui.button(mut v, "ok", "Save and connect", t, poraui.Button {}, .Submit { save: true })
+        }
+    }
+}

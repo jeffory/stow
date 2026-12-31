@@ -1,0 +1,96 @@
+/// Fixed geometry, shared by drawing and by finding what lies under a drag.
+namespace stow
+
+/// Room for the traffic lights: macOS keeps clicks in this strip for itself.
+pub const TITLE_H: f32 = 30.0
+pub const SIDEBAR_W: f32 = 212.0
+pub const TABS_H: f32 = 40.0
+pub const GAP: f32 = 10.0
+pub const HEAD_H: f32 = 82.0
+pub const COLS_H: f32 = 28.0
+pub const FOOT_H: f32 = 28.0
+pub const ROW_H: f32 = 30.0
+pub const QUEUE_BAR_H: f32 = 40.0
+pub const QUEUE_ROW_H: f32 = 44.0
+pub const QUEUE_ROWS: u64 = 4
+
+pub fn Model.queue_height(m: Model) -> f32 {
+    if !m.queue_open { return QUEUE_BAR_H }
+    let n = std.num.clamp(m.transfers.len(), 1, QUEUE_ROWS)
+    QUEUE_BAR_H + n.to_f32() * QUEUE_ROW_H + 8.0
+}
+
+pub fn Model.pane_rect(m: Model, side: Side) -> ui.Rect {
+    let w = std.f32.max(200.0, (m.w - SIDEBAR_W - GAP * 2.0) / 2.0)
+    let y = TITLE_H + TABS_H
+    let h = std.f32.max(200.0, m.h - y - GAP - m.queue_height() - GAP)
+    let x = SIDEBAR_W + (if side == .Local { 0.0 } else { w + GAP })
+    ui.Rect.new(x, y, w, h)
+}
+
+pub fn Model.rows_height(m: Model) -> f32 { m.pane_rect(.Local).h - HEAD_H - COLS_H - FOOT_H }
+
+pub fn Model.max_offset(m: Model, side: Side) -> f32 {
+    if m.tab() is .Some(t) {
+        let all = t.panes[side.ix()].rows.len().to_f32() * ROW_H
+        return std.f32.max(0.0, all - m.rows_height())
+    }
+    0.0
+}
+
+priv fn inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+pub fn Model.side_at(m: Model, x: f32, y: f32) -> Option<Side> {
+    if m.tabs.len() == 0 { return .None }
+    if inside(m.pane_rect(.Local), x, y) { return .Some(.Local) }
+    if inside(m.pane_rect(.Remote), x, y) { return .Some(.Remote) }
+    .None
+}
+
+pub fn Model.row_at(m: Model, side: Side, y: f32) -> Option<u64> {
+    let top = m.pane_rect(side).y + HEAD_H + COLS_H
+    if y < top || y >= top + m.rows_height() { return .None }
+    if m.tab() is .Some(t) {
+        let pane = t.panes[side.ix()]
+        let i = ((y - top + pane.offset) / ROW_H).to_u64()
+        if i < pane.rows.len() { return .Some(i) }
+    }
+    .None
+}
+
+/// What the current drag, from a pane or from Finder, would do at its position.
+pub fn Model.aim(m: Model) -> Option<Aim> {
+    let from: Option<Side> = .None
+    let x = 0.0f32
+    let y = 0.0f32
+    if m.finder is .Some((fx, fy)) {
+        x = fx
+        y = fy
+    } else if m.drag is .Some(d) {
+        if !d.live { return .None }
+        from = .Some(d.side)
+        x = d.x
+        y = d.y
+    } else {
+        return .None
+    }
+    let side = m.side_at(x, y) ?? { return .None }
+    let t = m.tab() ?? { return .None }
+    let pane = t.panes[side.ix()]
+    let folder: Option<u64> = .None
+    if m.row_at(side, y) is .Some(i) {
+        if pane.row(i) is .Some(e) {
+            if e.dir && !(from == .Some(side) && pane.picked.contains(e.name)) { folder = .Some(i) }
+        }
+    }
+    let usable = pane.fault is .None && (side == .Local || t.phase == .Ready)
+    let ok = match from {
+        .Some(s) => {
+            let same_tab = if m.drag is .Some(d) { d.tab == t.id } else { false }
+            if s == side { folder is .Some(_) && (same_tab || s == .Local) } else { true }
+        }
+        // Finder files can go to a server; in the local pane only folders make sense, to open them.
+        .None => true
+    }
+    .Some(Aim { side, folder, ok: ok && usable })
+}

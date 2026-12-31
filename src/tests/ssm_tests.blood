@@ -1,0 +1,81 @@
+/// Session Manager: the commands, what AWS says about them, and the form.
+namespace stow
+
+priv fn far_site() -> Site {
+    Site { id: 4, host: "i-0123456789abcdef0", user: "ec2-user", ssm: true, aws_region: "" }
+}
+
+test "instance ids" {
+    for id in ["i-0123456789abcdef0", "i-1234abcd", "mi-0123456789abcdef0"] { assert is_instance(id) }
+    for id in ["", "i-", "example.com", "i-short", "i-0123456789ABCDEF0", "x-0123456789abcdef0", "i-01234567 --x", "ip-10-0-0-1.ec2.internal"] { assert !is_instance(id) }
+}
+
+test "the forwarding command" {
+    let s = far_site()
+    assert forward_words(s).replace("\0", " ") == "aws ssm start-session --target=i-0123456789abcdef0 --document-name=AWS-StartPortForwardingSession --parameters={\"portNumber\":[\"22\"]}"
+    s.port = 2200
+    s.aws_profile = "my work"
+    s.aws_region = "eu-west-1"
+    let words = forward_words(s).split("\0")
+    assert words[words.len() - 3] == "--parameters={\"portNumber\":[\"2200\"]}"
+    assert words[words.len() - 2] == "--profile=my work"
+    assert words[words.len() - 1] == "--region=eu-west-1"
+}
+
+test "tunnels are shared by what they lead to" {
+    let a = far_site()
+    let b = far_site()
+    b.id = 5
+    b.path = "/srv"
+    assert a.tunnel() == b.tunnel()
+    b.port = 22
+    assert a.tunnel() == b.tunnel()
+    b.aws_profile = "other"
+    assert a.tunnel() != b.tunnel()
+    b.ssm = false
+    assert b.tunnel() == ""
+}
+
+test "aws errors become advice" {
+    let s = far_site()
+    let f = aws_fault(s, 254, "\nAn error occurred (TargetNotConnected) when calling the StartSession operation: i-0 is not connected.\n", false)
+    assert f.kind == .Offline
+    assert aws_fault(s, 255, "The SSO session associated with this profile has expired or is otherwise invalid.", false).detail == "aws sso login"
+    assert aws_fault(s, 254, "An error occurred (ExpiredTokenException) when calling the StartSession operation: x", false).kind == .Auth
+    assert aws_fault(s, -4, "", false).detail == "brew install awscli"
+    assert aws_fault(s, -3, "Enter MFA code for arn:aws:iam::1:mfa/me: ", false).detail == "aws sts get-caller-identity"
+    assert aws_fault(s, -2, "", true).kind == .Cancelled
+    assert aws_fault(s, 1, "one\ntwo\n\n", true).message == "AWS did not pass on the temporary key: two"
+}
+
+test "the form asks for an instance" {
+    let f = Form { id: 0, site: Site {} }
+    f.edit(.FormSsm)
+    assert f.site.ssm && f.site.user == "ec2-user" && f.site.aws_region == ""
+    f.site.host = "example.com"
+    assert f.finish() is .None
+    assert f.error.contains("instance ID")
+    f.site.host = " i-0123456789abcdef0 "
+    f.secret.set("left over")
+    let got = f.finish() ?? { assert false; return }
+    assert got.site.host == "i-0123456789abcdef0"
+    // Nothing is kept in the Keychain for a temporary key.
+    assert got.secret == ""
+    f.site.key_file = "~/.ssh/id"
+    let own = f.finish() ?? { assert false; return }
+    assert own.secret == "left over"
+    f.site.key_file = ""
+    f.site.host = "mi-0123456789abcdef0"
+    assert f.finish() is .None
+    assert f.error.contains("private key")
+    // Another protocol forgets the way in.
+    f.edit(.FormProtocol { protocol: .Ftp })
+    f.site.host = "example.com"
+    let ftp = f.finish() ?? { assert false; return }
+    assert !ftp.site.ssm
+}
+
+test "sites saved before session manager still open" {
+    let s = std.json.decode<Store>("{\"sites\":[{\"id\":1,\"protocol\":\"Sftp\",\"host\":\"h\"}],\"dark\":true,\"next_id\":2}") catch { _ => { assert false; return } }
+    assert !s.sites[0].ssm && s.sites[0].aws_region == "us-east-1"
+}

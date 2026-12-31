@@ -1,0 +1,433 @@
+/// Everything the window shows. Nothing here touches the disk, the network or the clock:
+/// changes that need them are queued as [[Effect]]s for the main loop.
+namespace stow
+
+@derive(Copy, Eq, Show)
+pub enum Column { Name, Size, Modified }
+
+pub struct Pane {
+    pub path: str = "/"
+    pub entries: Vec<Entry> = []
+    /// Indices into `entries`, filtered and sorted.
+    pub rows: Vec<u64> = []
+    pub picked: Set<str> = Set.new()
+    /// Row that keyboard movement starts from, and the far end of a shift-range.
+    pub cursor: u64 = 0
+    pub anchor: u64 = 0
+    pub filter: str = ""
+    pub sort: Column = .Name
+    pub descending: bool = false
+    pub hidden: bool = false
+    pub offset: f32 = 0.0
+    pub back: Vec<str> = []
+    /// The job whose listing is awaited; zero when idle.
+    pub waiting: u64 = 0
+    pub fault: Option<Fault> = .None
+    /// A name to select once the listing arrives.
+    pub reveal: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Connecting, Ready, Broken }
+
+pub struct Tab {
+    pub id: u64
+    pub login: Login
+    pub phase: Phase = .Connecting
+    pub panes: Vec<Pane>
+    /// The side that keyboard commands act on.
+    pub focus: Side = .Remote
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Queued, Running, Done, Failed, Cancelled }
+
+pub struct Transfer {
+    pub id: u64
+    pub name: str
+    pub login: Login
+    pub work: Move
+    pub stage: Stage = .Queued
+    pub slot: u64 = 0
+    pub files: u64 = 0
+    pub bytes: u64 = 0
+    pub moved: u64 = 0
+    pub skipped: u64 = 0
+    /// Bytes per second, smoothed.
+    pub rate: f64 = 0.0
+    pub sampled_ns: u64 = 0
+    pub since_ns: u64 = 0
+    pub note: str = ""
+    /// The [[Edit]] this carries a copy for; zero for an ordinary transfer.
+    pub edit: u64 = 0
+}
+
+/// Something picked up, from a pane or from Finder.
+pub struct Cargo {
+    pub source: str
+    pub name: str
+    pub dir: bool
+    pub size: u64
+}
+
+/// A drop or a transfer command, before its target folder has been checked.
+pub struct Batch {
+    pub tab: u64
+    pub from: Side
+    pub to: Side
+    pub dir: str
+    pub cargo: Vec<Cargo>
+}
+
+pub struct Clash { pub batch: Batch, pub names: Vec<str>, pub all: Vec<str> }
+
+pub enum Errand {
+    Navigate { side: Side, push: bool }
+    Change { side: Side, select: str, said: str }
+    Check { batch: Batch }
+    Carry { transfer: u64 }
+    Look { edit: u64 }
+    Launch
+}
+
+pub struct Pending { pub id: u64, pub tab: u64, pub errand: Errand }
+
+pub struct Drag {
+    pub tab: u64
+    pub side: Side
+    pub dir: str
+    pub cargo: Vec<Cargo>
+    pub start_x: f32
+    pub start_y: f32
+    pub x: f32
+    pub y: f32
+    /// False until the pointer has moved far enough to mean it.
+    pub live: bool = false
+    pub row: u64 = 0
+    /// Pressed plainly on one of several selected rows: if this turns out to be a click and not a
+    /// drag, only that row stays selected.
+    pub settle: bool = false
+}
+
+/// Where a drop would land.
+@derive(Copy, Eq)
+pub struct Aim { pub side: Side, pub folder: Option<u64>, pub ok: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Open, Transfer, Rename, Delete, NewFolder, CopyPath, Reveal, Refresh, SelectAll, Hidden, Up, Back
+    Connect, CloseTab, Reconnect, Theme, Queue, Palette, Find, ClearFinished, Edit, ChooseEditor
+}
+
+@derive(Copy)
+pub struct Menu { pub side: Side, pub x: f32, pub y: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum Field { Name, Host, Port, User, Secret, KeyFile, Path, Zone, Bucket, Profile }
+
+pub struct Form {
+    /// Zero for a new site.
+    pub id: u64 = 0
+    pub site: Site = Site {}
+    pub port: str = ""
+    pub secret: Secret = Secret {}
+    pub error: str = ""
+}
+
+pub struct Naming {
+    pub side: Side
+    /// Empty when a new folder is being named.
+    pub from: str = ""
+    pub dir: bool = true
+    pub value: str = ""
+    pub error: str = ""
+}
+
+pub enum Dialog {
+    None
+    Connect { form: Form }
+    Name { naming: Naming }
+    Delete { side: Side, items: Vec<Item> }
+    Clash { clash: Clash }
+    Forget { site: u64 }
+    /// A saved copy may be sent back.
+    Upload { edit: u64 }
+    /// Editing ends with changes that were not sent.
+    Abandon { edit: u64 }
+    /// The window closes with changes that were not sent.
+    Leave
+    Palette
+}
+
+pub enum Effect {
+    Send { job: Job }
+    Arm { slot: u64 }
+    Cancel { slot: u64 }
+    Save
+    /// Reads the saved secret, then opens the site.
+    Unlock { site: u64, edit: bool }
+    Keep { site: u64, secret: str }
+    Forget { site: u64 }
+    Copy { text: str }
+    Reveal { path: str }
+    ChooseKey
+    ChooseEditor
+    MakeDesk { dir: str }
+    /// Records what a downloaded copy looks like before it is edited.
+    Measure { edit: u64 }
+    /// Clears a copy away; see [[discard]].
+    Discard { file: str, base: u64 }
+    /// Looks at every copy once more, then closes the window or asks.
+    Depart
+}
+
+pub enum Msg {
+    Wake
+    Tick
+    Do { action: Action }
+    SelectTab { index: u64 }
+    CloseTab { index: u64 }
+    StepTab { back: bool }
+    OpenSite { id: u64 }
+    EditSite { id: u64 }
+    ForgetSite { id: u64 }
+    FormText { field: Field, value: str }
+    FormSecret { change: ui.FieldChange }
+    FormProtocol { protocol: Protocol }
+    FormShow
+    FormTls
+    FormSsm
+    FormImplicit
+    FormPlain
+    FormVirtual
+    FormKey
+    Submit { save: bool }
+    Focus { side: Side }
+    NewFolder { side: Side }
+    Reload { side: Side }
+    /// Sends the selection to the other side.
+    SendSide { side: Side }
+    Go { side: Side, path: str }
+    Order { side: Side, column: Column }
+    Filter { side: Side, value: str }
+    Scroll { side: Side, dy: f32 }
+    Press { side: Side, row: u64, x: f32, y: f32, mods: ui.Mods, clicks: u32 }
+    Context { side: Side, row: Option<u64>, x: f32, y: f32 }
+    Blank { side: Side }
+    Drag { x: f32, y: f32 }
+    Drop
+    DragEnd
+    Step { by: i64, extend: bool }
+    Pick { action: Action }
+    CloseMenu
+    NameText { value: str }
+    Confirm
+    Dismiss
+    Settle { choice: Choice }
+    Stop { transfer: u64 }
+    Retry { transfer: u64 }
+    Trust
+    Command { event: poraui.PickerEvent }
+    Toast { key: str }
+    Finder { x: f32, y: f32, over: bool }
+    EditRow { edit: u64 }
+    StopEdit { edit: u64 }
+    Leave
+}
+
+@derive(Copy, Eq, Show)
+pub enum Choice { Replace, Skip, KeepBoth }
+
+/// What is written to disk.
+@derive(std.Json)
+pub struct Store {
+    pub sites: Vec<Site> = []
+    pub dark: bool = true
+    pub next_id: u64 = 1
+    pub editor: str = ""
+}
+
+pub struct Model {
+    pub theme: poraui.theme.Theme = poraui.theme.Theme.skin(.Dark, .Cyan)
+    /// Window size in points, refreshed by the main loop.
+    pub w: f32 = 1240.0
+    pub h: f32 = 800.0
+    /// The native window, for the clipboard.
+    pub host: u64 = 0
+    pub sites: Vec<Site> = []
+    pub tabs: Vec<Tab> = []
+    pub active: u64 = 0
+    pub next_id: u64 = 1
+    pub transfers: Vec<Transfer> = []
+    /// Transfer id in each slot, zero when free.
+    pub slots: Vec<u64> = [0, 0, 0]
+    pub queue_open: bool = false
+    pub pending: Vec<Pending> = []
+    pub dialog: Dialog = .None
+    pub layer: poraui.OverlayState = poraui.OverlayState {}
+    pub palette: poraui.PickerState = poraui.PickerState.new([])
+    /// Clash questions waiting for the current dialog to close.
+    pub clashes: Vec<Clash> = []
+    pub menu: Option<Menu> = .None
+    pub drag: Option<Drag> = .None
+    /// Pointer position of a Finder drag over the window.
+    pub finder: Option<(f32, f32)> = .None
+    pub toasts: Vec<poraui.Toast> = []
+    pub effects: Vec<Effect> = []
+    /// The app that edits files, as a path; empty until one has been chosen.
+    pub editor: str = ""
+    /// Edit the selection as soon as an editor has been chosen.
+    pub edit_next: bool = false
+    pub edits: Vec<Edit> = []
+    /// Folder of this run's copies.
+    pub desk: str = ""
+    pub watched_ns: u64 = 0
+}
+
+pub fn Side.ix(s: Side) -> u64 {
+    match s {
+        .Local => 0
+        .Remote => 1
+    }
+}
+
+pub fn Model.tab(m: Model) -> Option<view Tab> { m.tabs.get_view(m.active) }
+
+pub fn Model.fresh_id(mut m: Model) -> u64 {
+    m.next_id += 1
+    m.next_id - 1
+}
+
+priv fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+/// Case-insensitive order that puts "file 9" before "file 10".
+pub fn natural_cmp(a: str, b: str) -> std.Ordering {
+    let xs: [u8] = a
+    let ys: [u8] = b
+    let i = 0u64
+    let j = 0u64
+    while i < xs.len && j < ys.len {
+        if digit(xs[i]) && digit(ys[j]) {
+            while i < xs.len && xs[i] == 48 { i += 1 }
+            while j < ys.len && ys[j] == 48 { j += 1 }
+            let si = i
+            let sj = j
+            while i < xs.len && digit(xs[i]) { i += 1 }
+            while j < ys.len && digit(ys[j]) { j += 1 }
+            if i - si != j - sj { return if i - si < j - sj { .Less } else { .Greater } }
+            for k in 0..i - si {
+                if xs[si + k] != ys[sj + k] { return if xs[si + k] < ys[sj + k] { .Less } else { .Greater } }
+            }
+            continue
+        }
+        let x = std.text.ascii_lower(xs[i])
+        let y = std.text.ascii_lower(ys[j])
+        if x != y { return if x < y { .Less } else { .Greater } }
+        i += 1
+        j += 1
+    }
+    let left = xs.len - i
+    let right = ys.len - j
+    if left != right { return if left < right { .Less } else { .Greater } }
+    a.cmp(b)
+}
+
+priv fn matches(name: str, needle: str) -> bool {
+    let _ = std.text.find_fold_from(name, needle, 0) catch { _ => return false }
+    true
+}
+
+/// Recomputes the visible rows after the entries, filter or order changed.
+pub fn Pane.arrange(mut p: Pane) {
+    let rows: Vec<u64> = []
+    let needle = p.filter.trim().clone()
+    for i in 0..p.entries.len() {
+        let name = p.entries[i].name
+        if !p.hidden && name.starts_with(".") { continue }
+        if needle.len > 0 && !matches(name, needle) { continue }
+        rows.push(i)
+    }
+    let entries = p.entries
+    let sort = p.sort
+    let descending = p.descending
+    rows.sort_by { x, y =>
+        let a = entries[x]
+        let b = entries[y]
+        // Folders stay on top whichever way the rest is sorted.
+        if a.dir != b.dir { return if a.dir { .Less } else { .Greater } }
+        let order = match sort {
+            .Name => natural_cmp(a.name, b.name)
+            .Size => a.size.cmp(b.size)
+            .Modified => a.modified.cmp(b.modified)
+        }
+        if order == .Equal { return natural_cmp(a.name, b.name) }
+        if !descending { return order }
+        if order == .Less { .Greater } else { .Less }
+    }
+    p.rows = rows
+    if p.cursor >= p.rows.len() { p.cursor = if p.rows.len() > 0 { p.rows.len() - 1 } else { 0 } }
+    if p.anchor >= p.rows.len() { p.anchor = p.cursor }
+}
+
+pub fn Pane.row(p: Pane, i: u64) -> Option<view Entry> {
+    if i >= p.rows.len() { return .None }
+    p.entries.get_view(p.rows[i])
+}
+
+pub fn Pane.take(mut p: Pane, path: str, move entries: Vec<Entry>) {
+    let same = p.path == path
+    p.path = path.clone()
+    p.entries = entries
+    p.waiting = 0
+    p.fault = .None
+    if same {
+        let here: Set<str> = Set.new()
+        for e in p.entries { here.insert(e.name.clone()) }
+        p.picked.retain { n => here.contains(n) }
+    } else {
+        p.picked.clear()
+        p.filter = ""
+        p.offset = 0.0
+        p.cursor = 0
+        p.anchor = 0
+    }
+    p.arrange()
+    if p.reveal.len > 0 {
+        for i in 0..p.rows.len() {
+            if p.entries[p.rows[i]].name == p.reveal {
+                p.picked.clear()
+                p.picked.insert(p.reveal.clone())
+                p.cursor = i
+                p.anchor = i
+            }
+        }
+        p.reveal = ""
+    }
+}
+
+/// The selected entries in the order they are shown.
+pub fn Pane.selection(p: Pane) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in p.rows {
+        let e = p.entries[i]
+        if p.picked.contains(e.name) { out.push(Item { name: e.name.clone(), dir: e.dir }) }
+    }
+    out
+}
+
+pub fn Pane.cargo(p: Pane) -> Vec<Cargo> {
+    let out: Vec<Cargo> = []
+    for i in p.rows {
+        let e = p.entries[i]
+        if p.picked.contains(e.name) {
+            out.push(Cargo { source: child_path(p.path, e.name), name: e.name.clone(), dir: e.dir, size: e.size })
+        }
+    }
+    out
+}
+
+pub fn Model.busy(m: Model) -> u64 {
+    let n = 0u64
+    for t in m.transfers { if t.stage == .Running || t.stage == .Queued { n += 1 } }
+    n
+}

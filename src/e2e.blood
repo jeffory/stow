@@ -1,0 +1,312 @@
+/// Drives the real app loop from a script, with real workers and servers:
+///   STOW_HOME=<empty folder> STOW_SCRIPT=<file> STOW_SHOTS=<folder> stow-e2e
+/// STOW_VISIBLE=1 plays it in a real window instead.
+/// Passwords stay in memory; the Keychain is not used.
+namespace stow.e2e
+
+priv struct Step { words: Vec<str>, line: str }
+
+priv struct Player {
+    steps: Vec<Step>
+    at: u64 = 0
+    /// Turns to let pass before the next step, so that layout catches up with input.
+    rest: u64 = 3
+    started_ns: u64 = 0
+    shots: str
+    failed: bool = false
+}
+
+priv const PATIENCE_NS: u64 = 8000000000
+
+/// Fills in the long, constant part of node paths.
+priv fn expand(path: str) -> str {
+    if path.starts_with("local/") { return "root/main/work/panes/$path" }
+    if path.starts_with("remote/") { return "root/main/work/panes/$path" }
+    if path.starts_with("side/") { return "root/main/sidebar/${path[5..path.len]}" }
+    if path.starts_with("work/") { return "root/main/$path" }
+    if path.starts_with("connect/") { return "root/connect/place/panel/${path[8..path.len]}" }
+    if path.starts_with("naming/") { return "root/naming/place/panel/${path[7..path.len]}" }
+    if path.starts_with("clash/") { return "root/clash/place/panel/${path[6..path.len]}" }
+    "root/$path"
+}
+
+/// The rectangle of a node, or of the row named `local:NAME` or `remote:NAME`.
+priv fn locate(mut r: ui.app.Runner<stow.Win, stow.Msg>, m: stow.Model, path: str) -> Option<ui.Rect> {
+    for side in [stow.Side.Local, .Remote] {
+        let tag = if side == .Local { "local:" } else { "remote:" }
+        if path.starts_with(tag) {
+            let raw = path[tag.len..path.len].clone()
+            let name = raw.replace("_", " ")
+            let t = m.tab()?
+            let pane = t.panes[side.ix()]
+            let box = m.pane_rect(side)
+            for i in 0..pane.rows.len() {
+                let e = pane.row(i)?
+                if e.name == name || e.name == raw {
+                    let y = box.y + stow.HEAD_H + stow.COLS_H + i.to_f32() * stow.ROW_H - pane.offset
+                    if y > box.y + box.h - stow.FOOT_H - stow.ROW_H { return .None }
+                    return .Some(ui.Rect.new(box.x + 10.0, y, 180.0, stow.ROW_H))
+                }
+            }
+            return .None
+        }
+    }
+    if path.starts_with("tab:") {
+        // The Nth tab from the left, whatever its id.
+        let i = std.text.parse_u64(path[4..path.len]) ?? 0
+        let w = m.tab_width() + 6.0
+        return .Some(ui.Rect.new(stow.SIDEBAR_W + w * i.to_f32() + 20.0, stow.TITLE_H, 60.0, 32.0))
+    }
+    let comma = path.find(",") ?? path.len
+    if comma < path.len {
+        let x = std.text.parse_u64(path[0..comma]) ?? 0
+        let y = std.text.parse_u64(path[comma + 1..path.len]) ?? 0
+        return .Some(ui.Rect.new(x.to_f32(), y.to_f32(), 0.0, 0.0))
+    }
+    let full = expand(path)
+    if path.starts_with("transfer:") {
+        // transfer:NAME/stop is a button in that transfer's row.
+        let slash = path.rfind("/") ?? path.len
+        let name = path[9..slash].clone()
+        for x in m.transfers {
+            if x.name == name { full = "root/main/work/queue/list/#${x.id}${path[slash..path.len]}/action" }
+        }
+    }
+    if path.starts_with("edit:") {
+        // edit:NAME is a row under "Editing", edit:NAME/stop the button in it.
+        let slash = path.find("/") ?? path.len
+        for x in m.edits {
+            if x.name == path[5..slash] { full = "root/main/sidebar/edits/#${x.id}${path[slash..path.len]}${if slash < path.len { "/action" } else { "" }}" }
+        }
+    }
+    let found: Option<ui.Rect> = .None
+    let leased = r.take_slot(0)
+    if move leased is .Some(lw) {
+        found = lw.session.scene.rect_of(poraui.scene.id(full))
+        r.restore_slot(0, move lw)
+    }
+    found
+}
+
+priv fn post(m: stow.Model, kind: u32, mods: u64, x: f32, y: f32) needs { ui.WindowHost } {
+    let _ = ui.WindowHost.post_event(m.host, kind.to_u64(), mods, (x * 16.0).to_i64(), (y * 16.0).to_i64())
+}
+
+priv fn mod_bits(words: Vec<str>) -> u64 {
+    let out = 0u64
+    for w in words {
+        match w {
+            "cmd" => out |= 1
+            "shift" => out |= 2
+            "opt" => out |= 4
+            "ctrl" => out |= 8
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn key_code(name: str) -> i64 {
+    match name {
+        "tab" => 9
+        "enter" => 13
+        "escape" => 27
+        "backspace" => 127
+        "up" => 63232
+        "down" => 63233
+        "left" => 63234
+        "right" => 63235
+        "delete" => 63272
+        "home" => 63273
+        "end" => 63275
+        "f2" => 63237
+        _ => name.byte(0).to_i64()
+    }
+}
+
+/// Everything on screen that a script may wait for, as one text.
+priv fn words_on_screen(m: stow.Model) -> str {
+    let out = ""
+    if m.tab() is .Some(t) {
+        out.push("tab=${m.active} tabs=${m.tabs.len()} phase=${t.phase} focus=${t.focus}\n")
+        for side in [stow.Side.Local, .Remote] {
+            let p = t.panes[side.ix()]
+            out.push("$side path=${p.path} rows=${p.rows.len()} picked=${p.picked.len()} waiting=${p.waiting != 0}\n")
+            for i in p.rows { out.push("$side has ${p.entries[i].name} (${p.entries[i].size})\n") }
+            if p.fault is .Some(f) { out.push("$side fault=${f.kind} ${f.message} ${f.detail}\n") }
+        }
+    } else { out.push("tabs=0\n") }
+    for x in m.transfers { out.push("transfer ${x.name} ${x.stage} ${x.moved}/${x.bytes} ${x.note}\n") }
+    for x in m.edits { out.push("edit ${x.name} ${x.stage} unsent=${x.unsent()}\n") }
+    for x in m.toasts { out.push("toast ${x.title}: ${x.detail}\n") }
+    for s in m.sites { out.push("site ${s.title()}\n") }
+    let dialog = match m.dialog {
+        .None => "none"
+        .Connect { form } => "connect protocol=${form.site.protocol} host=${form.site.host} user=${form.site.user} port=${form.port} path=${form.site.path} secret=${form.secret.text.len} error=${form.error}"
+        .Name { naming } => "name value=${naming.value} error=${naming.error}"
+        .Delete { items, .. } => "delete ${items.len()}"
+        .Clash { clash } => "clash ${std.text.join(clash.names, ",")}"
+        .Forget { .. } => "forget"
+        .Upload { edit } => "upload doubt=${for_edit(m, edit)}"
+        .Abandon { .. } => "abandon"
+        .Leave => "leave"
+        .Palette => "palette"
+    }
+    out.push("dialog $dialog\n")
+    out.push("menu=${m.menu is .Some(_)} busy=${m.busy()} dark=${m.theme.is_dark()} drag=${m.drag is .Some(_)}\n")
+    if m.drag is .Some(d) { out.push("drag live=${d.live} from ${d.start_x},${d.start_y} at ${d.x},${d.y} cargo=${d.cargo.len()}\n") }
+    if m.aim() is .Some(a) { out.push("aim ${a.side} ok=${a.ok} folder=${a.folder is .Some(_)}\n") }
+    out
+}
+
+priv fn for_edit(m: stow.Model, id: u64) -> stow.Doubt {
+    for e in m.edits { if e.id == id { return e.doubt } }
+    .None
+}
+
+priv fn Player.fail_with(mut p: Player, why: str, m: stow.Model) -> bool needs { std.sys.Stdio, ui.WindowHost } {
+    std.sys.Stdio.eprintln("FAIL ${p.steps[p.at].line}: $why\n${words_on_screen(m)}")
+    let _ = ui.WindowHost.screenshot(m.host, "${p.shots}/failure.png")
+    p.failed = true
+    false
+}
+
+/// Performs the next step. Returns false when the script is over.
+priv fn Player.play(mut p: Player, mut r: ui.app.Runner<stow.Win, stow.Msg>, mut m: stow.Model) -> bool
+    needs { stow.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock, ui.WindowHost }
+{
+    r.set_idle_wait_ms(4)
+    if m.host == 0 { return true }
+    if p.rest > 0 {
+        p.rest -= 1
+        // Each pass wakes the loop once more, so that it never waits for outside input.
+        let _ = ui.WindowHost.post_event(m.host, 1, 0, 0, 0)
+        return true
+    }
+    if p.at >= p.steps.len() { return false }
+    let words = p.steps[p.at].words.clone()
+    let arg = if words.len() > 1 { words[1].clone() } else { "" }
+    let now = std.perf.now_ns()
+    if p.started_ns == 0 { p.started_ns = now }
+    let verb = words[0].clone()
+    let done = true
+    let gap = 3u64
+    match verb {
+        "until" => {
+            let want = p.steps[p.at].line[6..p.steps[p.at].line.len].clone()
+            done = words_on_screen(m).contains(want)
+        }
+        "gone" => {
+            let want = p.steps[p.at].line[5..p.steps[p.at].line.len].clone()
+            done = !words_on_screen(m).contains(want)
+        }
+        "sleep" => done = now - p.started_ns > (std.text.parse_u64(arg) ?? 0) * 1000000
+        "shot" => {
+            let file = "${p.shots}/$arg.png"
+            if ui.WindowHost.screenshot(m.host, file) == 0 { return p.fail_with("no screenshot", m) }
+        }
+        "say" => std.sys.Stdio.eprintln(words_on_screen(m))
+        "type" => {
+            let line = p.steps[p.at].line
+            for ch in std.text.chars(line[5..line.len]) {
+                let _ = ui.WindowHost.post_event(m.host, 8, 0, 0, ch.to_i64())
+            }
+        }
+        "key" => {
+            let bits = mod_bits(words)
+            let code = key_code(words[words.len() - 1])
+            let _ = ui.WindowHost.post_event(m.host, 7, bits, code, 0)
+        }
+        "close" => { let _ = ui.WindowHost.post_event(m.host, ui.engine.EV_QUIT.to_u64(), 0, 0, 0) }
+        "resize" => {
+            let h = std.text.parse_i64(words[2]) ?? 0
+            let _ = ui.WindowHost.post_event(m.host, 2, 0, (std.text.parse_i64(arg) ?? 0) * 16, h * 16)
+        }
+        "wheel" => {
+            let box = locate(mut r, m, arg)
+            if box is .Some(b) {
+                post(m, 3, 0, b.x + b.w / 2.0, b.y + b.h / 2.0)
+                let dy = std.text.parse_i64(words[2]) ?? 0
+                let _ = ui.WindowHost.post_event(m.host, 6, 0x00400000, 0, dy * 16)
+            } else { done = false }
+        }
+        "finder" => {
+            // finder TARGET FILE...: what the drop view reports, without Finder itself.
+            if locate(mut r, m, arg) is .Some(b) {
+                let cmds = ui.Cmds.new<stow.Msg>()
+                m.finder_drop(b.x + b.w / 2.0, b.y + b.h / 2.0, stow.cargo_of(words[2..words.len()].to_vec()), mut cmds)
+                stow.Net.wake()
+            } else { done = false }
+        }
+        _ => {
+            // click, dclick, rclick, cmdclick, shiftclick, press, over, release
+            let box = locate(mut r, m, arg)
+            if box is .Some(b) {
+                let x = b.x + b.w / 2.0
+                let y = b.y + b.h / 2.0
+                let mods: u64 = match verb {
+                    "rclick" => 1 << 16
+                    "mclick" => 2 << 16
+                    "cmdclick" => 1
+                    "shiftclick" => 2
+                    _ => 0
+                }
+                match verb {
+                    "over" => post(m, 3, 0, x, y)
+                    "press" => {
+                        post(m, 3, 0, x, y)
+                        post(m, 4, 0, x, y)
+                    }
+                    "release" => {
+                        post(m, 3, 0, x, y)
+                        post(m, 5, 0, x, y)
+                    }
+                    "click" | "dclick" | "rclick" | "mclick" | "cmdclick" | "shiftclick" => {
+                        post(m, 3, mods, x, y)
+                        for _ in 0..(if verb == "dclick" { 2u64 } else { 1u64 }) {
+                            post(m, 4, mods, x, y)
+                            post(m, 5, mods, x, y)
+                        }
+                        gap = 6
+                    }
+                    _ => return p.fail_with("unknown step", m)
+                }
+            } else { done = false }
+        }
+    }
+    if done {
+        p.at += 1
+        p.started_ns = 0
+        p.rest = gap
+    } else {
+        if now - p.started_ns > PATIENCE_NS { return p.fail_with("timed out", m) }
+        std.sys.Clock.sleep(std.time.millis(5))
+        p.rest = 1
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, stow.Net, stow.Mac, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.CredentialHost.Memory } {
+        let home = std.sys.Env.var("STOW_HOME") ?? ""
+        let text = std.sys.Fs.read_text(std.sys.Env.var("STOW_SCRIPT") ?? "") ?? ""
+        if home.len == 0 || text.len == 0 {
+            std.sys.Stdio.eprintln("Set STOW_HOME to an empty folder and STOW_SCRIPT to a script.")
+            return 2
+        }
+        let p = Player { steps: [], shots: std.sys.Env.var("STOW_SHOTS") ?? home }
+        for line in text.lines() {
+            if line.len > 0 && !line.starts_with("#") { p.steps.push(Step { words: [w.clone() for w in line.split(" ") if w.len > 0], line: line.clone() }) }
+        }
+        if std.sys.Env.var("STOW_VISIBLE") is .Some(_) {
+            let r = ui.app.Runner.open<stow.Win, stow.Msg>()
+            stow.run_app(mut r) { mut run, mut m => p.play(mut run, mut m) }
+        } else {
+            let r = ui.app.Runner.open_headless<stow.Win, stow.Msg>()
+            stow.run_app(mut r) { mut run, mut m => p.play(mut run, mut m) }
+        }
+        if p.failed { return 1 }
+        std.sys.Stdio.eprintln("ok ${p.at} steps")
+        0
+    }
+}

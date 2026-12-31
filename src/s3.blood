@@ -1,0 +1,129 @@
+/// The part of the S3 REST API a file browser needs. libcurl signs the requests.
+namespace stow
+
+pub struct S3Page {
+    pub entries: Vec<Entry>
+    /// Where the next page starts; empty after the last one.
+    pub next: str
+}
+
+/// The text between the first `<name>` and its close, from byte `from`.
+priv fn tag(xml: str, name: str, from: u64) -> Option<str> {
+    let open = "<$name>"
+    let start = xml.find_from(open, from) catch { _ => return .None }
+    let body = start + open.len
+    let end = xml.find_from("</$name>", body) catch { _ => return .None }
+    let inner = xml[body..end].clone()
+    .Some(unescape(inner))
+}
+
+pub fn unescape(s: str) -> str {
+    if s.starts_with("<![CDATA[") && s.ends_with("]]>") { return s[9..s.len - 3].clone() }
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let i = 0u64
+    while i < s.len {
+        let amp = s.find_from("&", i) ?? s.len
+        out.push(s[i..amp])
+        if amp == s.len { break }
+        let semi = s.find_from(";", amp) ?? s.len
+        if semi == s.len || semi - amp > 10 {
+            out.push("&")
+            i = amp + 1
+            continue
+        }
+        let name = s[amp + 1..semi]
+        match name {
+            "amp" => out.push("&")
+            "lt" => out.push("<")
+            "gt" => out.push(">")
+            "quot" => out.push("\"")
+            "apos" => out.push("'")
+            _ => {
+                let code = 0u32
+                if name.starts_with("#x") {
+                    let digits: [u8] = name[2..name.len]
+                    for b in digits { code = code * 16 + (std.enc.hex_nibble(b) ?? 0).to_u32() }
+                } else if name.starts_with("#") {
+                    code = (num(name[1..name.len]) ?? 0).to_u32()
+                }
+                if code > 0 && code < 0xd800 || code > 0xdfff && code < 0x110000 { out.push_scalar(code) }
+            }
+        }
+        i = semi + 1
+    }
+    out
+}
+
+/// Calls `f` with the inside of every `<name>` element.
+priv fn each_tag(xml: str, name: str, f: |str| -> ()) {
+    let open = "<$name>"
+    let close = "</$name>"
+    let at = 0u64
+    while true {
+        let start = xml.find_from(open, at) catch { _ => break }
+        let end = xml.find_from(close, start) catch { _ => break }
+        let body = xml[start + open.len..end].clone()
+        f(body)
+        at = end + close.len
+    }
+}
+
+/// One ListObjectsV2 page asked for with `encoding-type=url`, as names below `prefix`.
+pub fn parse_objects(xml: str, prefix: str, offset: i64) -> S3Page {
+    let entries: Vec<Entry> = []
+    each_tag(xml, "CommonPrefixes") { body =>
+        let key = decoded(tag(body, "Prefix", 0) ?? "")
+        if key.len > prefix.len + 1 && key.starts_with(prefix) && key.ends_with("/") {
+            let name = key[prefix.len..key.len - 1].clone()
+            if safe_name(name) { entries.push(Entry { name, dir: true }) }
+        }
+    }
+    each_tag(xml, "Contents") { body =>
+        let key = decoded(tag(body, "Key", 0) ?? "")
+        // The folder's own zero-byte marker is not a file in it.
+        if key.len > prefix.len && key.starts_with(prefix) {
+            let name = key[prefix.len..key.len].clone()
+            if safe_name(name) {
+                let t = parse_iso_time(tag(body, "LastModified", 0) ?? "")
+                entries.push(Entry {
+                    name
+                    size: num(tag(body, "Size", 0) ?? "") ?? 0
+                    modified: if t == 0 { 0 } else { t + offset }
+                })
+            }
+        }
+    }
+    S3Page { entries, next: tag(xml, "NextContinuationToken", 0) ?? "" }
+}
+
+pub fn parse_buckets(xml: str, offset: i64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    each_tag(xml, "Bucket") { body =>
+        let name = tag(body, "Name", 0) ?? ""
+        let t = parse_iso_time(tag(body, "CreationDate", 0) ?? "")
+        if safe_name(name) { out.push(Entry { name, dir: true, modified: if t == 0 { 0 } else { t + offset } }) }
+    }
+    out
+}
+
+/// The service's own words for a failure, or nothing when the body is not an S3 error.
+pub fn parse_s3_error(xml: str) -> Option<(str, str)> {
+    if !xml.contains("<Error>") { return .None }
+    .Some((tag(xml, "Code", 0) ?? "Error", tag(xml, "Message", 0) ?? ""))
+}
+
+priv fn decoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+/// Splits `/bucket/key/parts` into its bucket and key.
+pub fn split_bucket(path: str) -> (str, str) {
+    let p = trim_slash(path)
+    if p == "/" { return ("", "") }
+    let slash = p.find_from("/", 1) ?? p.len
+    if slash == p.len { return (p[1..p.len].clone(), "") }
+    (p[1..slash].clone(), p[slash + 1..p.len].clone())
+}

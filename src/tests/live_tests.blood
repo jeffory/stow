@@ -1,0 +1,264 @@
+/// The engine against real servers. Start them with `tools/servers.sh FOLDER`, then run
+/// `STOW_TEST_SERVERS=FOLDER blood test --tag live`.
+namespace stow
+
+priv fn live_login(name: str, root: str) -> Login needs { std.sys.Fs } {
+    match name {
+        "ftp" => Login { site: Site { id: 1, protocol: .Ftp, host: "127.0.0.1", port: 2121, user: "demo" }, secret: "secret" }
+        "ftps" => Login { site: Site { id: 1, protocol: .Ftps, host: "127.0.0.1", port: 2122, user: "demo", insecure_tls: true }, secret: "secret" }
+        "sftp" => Login { site: Site { id: 1, protocol: .Sftp, host: "127.0.0.1", port: 2200, user: "demo" }, secret: "secret", accept_host: true }
+        "openssh" => {
+            let who = (std.sys.Fs.read_text("$root/user") ?? "").trim()
+            Login { site: Site { id: 1, protocol: .Sftp, host: "127.0.0.1", port: 2222, user: who, path: "$root/data/ossh", key_file: "$root/ossh_user" }, accept_host: true }
+        }
+        "ssm" => {
+            let who = (std.sys.Fs.read_text("$root/user") ?? "").trim()
+            Login { site: Site { id: 1, protocol: .Sftp, host: "i-0123456789abcdef0", user: who, path: "$root/data/ssm", ssm: true, aws_region: "" }, accept_host: true }
+        }
+        "dav" => Login { site: Site { id: 1, protocol: .DavPlain, host: "127.0.0.1", port: 8480, user: "demo" }, secret: "secret" }
+        "davs" => Login { site: Site { id: 1, protocol: .Dav, host: "127.0.0.1", port: 8443, user: "demo", insecure_tls: true }, secret: "secret" }
+        _ => {
+            let cred = std.sys.Fs.read_text("$root/s3cred") ?? ""
+            let parts = cred.trim().split(" ")
+            Login { site: Site { id: 1, protocol: .S3, host: "http://127.0.0.1:5555", user: parts[0].clone(), bucket: "media" }, secret: parts[1].clone() }
+        }
+    }
+}
+
+priv fn names(entries: Vec<Entry>) -> str {
+    let all = [e.name.clone() for e in entries]
+    all.sort()
+    std.text.join(all, "|")
+}
+
+priv fn move_now(mut w: Wire, login: Login, work: Move) -> Outcome needs { Net, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    Net.slot_arm(3)
+    let sized = false
+    let done = transfer(mut w, login, 3, work) { _, _ => sized = true }?
+    assert sized
+    done
+}
+
+priv fn look_now(mut w: Wire, login: Login, path: str) -> Outcome needs { Net, Mac, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let out = std.sync.Channel.unbounded<Reply>()
+    defer std.sync.Channel.release(move out)
+    run(mut w, Job { id: 1, side: .Remote, login: login.clone(), op: .Look { path: path.clone() } }, out)?
+}
+
+/// Browses, uploads a tree, renames it, brings it back and deletes it.
+priv fn round_trip(name: str) needs { Net, Mac, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { Fault, std.sys.IoError, std.Malformed } {
+    let root = std.sys.Env.var("STOW_TEST_SERVERS") ?? ""
+    if root.len == 0 { return }
+    let tmp = "$root/tmp-$name"
+    let _ = std.sys.Fs.remove_tree(tmp) catch { _ => {} }
+    std.sys.Fs.make_dir_all("$tmp/up/sub dir/empty")?
+    std.sys.write_text("$tmp/up/a.txt", "alpha")?
+    std.sys.write_text("$tmp/up/zero", "")?
+    std.sys.write_text("$tmp/up/sub dir/quote \"x\" + 100% & #1.txt", "beta")?
+    let login = live_login(name, root)
+    // Runs last: ends the tunnel, if there was one.
+    defer Net.tunnel_keep("")
+    let w = Wire.open(Places { hosts: "$tmp/known_hosts", home: "/", keys: "$tmp/key" })
+    defer w.close()
+    let home = w.connect(login)?
+    let top = w.list(login, home)?
+    assert names(top).contains("readme.txt")
+    assert w.list(login, child_path(home, "logs"))?.len() == 300
+    let far = child_path(home, "stow-$name")
+    let _ = w.remove(login, far, true) catch { _ => {} }
+
+    let up = move_now(mut w, login, Move { to: .Remote, source: "$tmp/up", target: far.clone(), dir: true })?
+    assert up is .Finished { files: 3, bytes: 9, .. }
+    assert names(w.list(login, far)?) == "a.txt|sub dir|zero"
+    w.rename(login, child_path(far, "a.txt"), child_path(far, "b c.txt"), false)?
+    w.rename(login, child_path(far, "sub dir"), child_path(far, "moved"), true)?
+    w.make_dir(login, child_path(far, "made"))?
+    let after = w.list(login, far)?
+    assert names(after) == "b c.txt|made|moved|zero"
+    for e in after { assert e.dir == (e.name == "made" || e.name == "moved") }
+
+    let seen = look_now(mut w, login, child_path(far, "b c.txt"))?
+    assert seen is .Seen { there: true, size: 5, .. }
+    let gone = look_now(mut w, login, child_path(far, "a.txt"))?
+    assert gone is .Seen { there: false, .. }
+
+    let down = move_now(mut w, login, Move { to: .Local, source: far.clone(), target: "$tmp/down", dir: true })?
+    assert down is .Finished { files: 3, bytes: 9, .. }
+    assert std.sys.Fs.read_text("$tmp/down/b c.txt")? == "alpha"
+    assert std.sys.Fs.read_text("$tmp/down/zero")? == ""
+    assert std.sys.Fs.read_text("$tmp/down/moved/quote \"x\" + 100% & #1.txt")? == "beta"
+    assert std.sys.Fs.exists("$tmp/down/made")?
+    assert std.sys.Fs.exists("$tmp/down/moved/empty")?
+
+    w.remove(login, far, true)?
+    assert !names(w.list(login, home)?).contains("stow-$name")
+
+    let _missing = w.download(login, child_path(home, "nope.txt"), "$tmp/nope", 3) catch { f => {
+        assert f.kind == .Missing || f.kind == .Denied
+        std.sys.Fs.remove_tree(tmp)?
+        return
+    } }
+    assert false
+}
+
+@tag("live") test "live ftp" { provide { std.sys.Host, Net, Mac } { round_trip("ftp")? } }
+@tag("live") test "live ftps" { provide { std.sys.Host, Net, Mac } { round_trip("ftps")? } }
+@tag("live") test "live sftp" { provide { std.sys.Host, Net, Mac } { round_trip("sftp")? } }
+@tag("live") test "live openssh" { provide { std.sys.Host, Net, Mac } { round_trip("openssh")? } }
+@tag("live") test "live sftp through session manager" { provide { std.sys.Host, Net, Mac } { round_trip("ssm")? } }
+@tag("live") test "live s3" { provide { std.sys.Host, Net, Mac } { round_trip("s3")? } }
+@tag("live") test "live webdav" { provide { std.sys.Host, Net, Mac } { round_trip("dav")? } }
+@tag("live") test "live webdav over tls with digest" { provide { std.sys.Host, Net, Mac } { round_trip("davs")? } }
+
+/// What only WebDAV does its own way: refusing to overwrite, and whole folders in one request.
+@tag("live") test "live webdav refusals" {
+    provide { std.sys.Host, Net } {
+        let root = std.sys.Env.var("STOW_TEST_SERVERS") ?? ""
+        if root.len > 0 {
+            for name in ["dav", "davs"] {
+                let w = Wire.open(Places { hosts: "$root/dav_hosts", home: "/" })
+                defer w.close()
+                let login = live_login(name, root)
+                let far = "/refusals"
+                let _ = w.remove(login, far, true) catch { _ => {} }
+                w.make_dir(login, far)?
+                std.sys.write_text("$root/refusal-$name", "one")?
+                // The first request on this handle after a listing, and one on a handle that has met nobody.
+                w.upload(login, "$root/refusal-$name", "$far/a", 3, 3)?
+                let cold = Wire.open(Places { hosts: "$root/dav_hosts", home: "/" })
+                defer cold.close()
+                cold.upload(login, "$root/refusal-$name", "$far/b", 3, 3)?
+                let renamed = try { w.rename(login, "$far/a", "$far/b", false)?; "done" } catch { Fault { message, .. } => message }
+                assert renamed == "b already exists."
+                let made = try { w.make_dir(login, far)?; "done" } catch { Fault { message, .. } => message }
+                assert made == "refusals already exists."
+                let listed = try { let _ = w.list(login, "$far/none")?; FaultKind.Other } catch { Fault { kind, .. } => kind }
+                assert listed == .Missing
+                // `ensure_dir` relies on this to tell a file from a folder.
+                let file = try { let _ = w.list(login, "$far/a")?; true } catch { _ => false }
+                assert !file
+                let lost = try { w.upload(login, "$root/refusal-$name", "$far/none/c", 3, 3)?; FaultKind.Other } catch { Fault { kind, .. } => kind }
+                assert lost == .Missing
+                assert names(w.list(login, far)?) == "a|b"
+                w.remove(login, far, true)?
+                std.sys.Fs.remove("$root/refusal-$name")?
+            }
+        }
+    }
+}
+
+@tag("live") test "live faults name their cause" {
+    provide { std.sys.Host, Net } {
+        let root = std.sys.Env.var("STOW_TEST_SERVERS") ?? ""
+        if root.len > 0 {
+            let w = Wire.open(Places { hosts: "$root/fault_hosts", home: "/" })
+            defer w.close()
+            for name in ["ftp", "ftps", "sftp", "s3", "dav", "davs"] {
+                let login = live_login(name, root)
+                login.secret = "wrong"
+                assert "$name ${fault_kind(mut w, login)}" == "$name FaultKind.Auth"
+            }
+            let login = live_login("ftps", root)
+            login.site.insecure_tls = false
+            assert fault_kind(mut w, login) == .Certificate
+            let web = live_login("davs", root)
+            web.site.insecure_tls = false
+            assert fault_kind(mut w, web) == .Certificate
+            let fresh = Wire.open(Places { hosts: "$root/never_written_hosts", home: "/" })
+            defer fresh.close()
+            let ssh = live_login("sftp", root)
+            ssh.accept_host = false
+            assert fault_kind(mut fresh, ssh) == .HostNew
+            ssh.site.port = 1
+            assert fault_kind(mut fresh, ssh) == .Offline
+            // The same name now answers with another key.
+            let hosts = "$root/changed_hosts"
+            let _ = std.sys.Fs.remove(hosts) catch { _ => {} }
+            let first = Wire.open(Places { hosts: hosts.clone(), home: "/" })
+            defer first.close()
+            assert fault_kind(mut first, live_login("sftp", root)) == .Other
+            let saved = std.sys.Fs.read_text(hosts)?
+            let other = std.sys.Fs.read_text("$root/ossh_other.pub")?.split(" ")
+            let line = saved.split(" ")
+            std.sys.write_text(hosts, "${line[0]} ${line[1]} ${other[1]}\n")?
+            let second = Wire.open(Places { hosts: hosts.clone(), home: "/" })
+            defer second.close()
+            assert fault_kind(mut second, live_login("sftp", root)) == .HostChanged
+        }
+    }
+}
+
+/// Needs `STOW_AWS` to name tools/fake_aws.py.
+@tag("live") test "live session manager faults" {
+    provide { std.sys.Host, Net } {
+        let root = std.sys.Env.var("STOW_TEST_SERVERS") ?? ""
+        if root.len > 0 {
+            assert (std.sys.Env.var("STOW_AWS") ?? "").len > 0
+            defer Net.tunnel_keep("")
+            let w = Wire.open(Places { hosts: "$root/ssm_hosts", home: "/", keys: "$root/ssm_key" })
+            defer w.close()
+            let _ = std.sys.Fs.remove("$root/ssm_hosts") catch { _ => {} }
+            let cases = [
+                ("expired", FaultKind.Auth, "Your AWS login has expired. Log in with this command, then try again.", "aws sso login --profile expired")
+                ("nobody", .Auth, "This Mac has no AWS profile named “nobody”.", "aws configure list-profiles")
+                ("noplugin", .Other, "The AWS command line tool needs its Session Manager plugin.", "brew install --cask session-manager-plugin")
+                ("noregion", .Other, "The AWS profile names no region.", "")
+                ("denied", .Denied, "AWS does not let you open a session to i-0123456789abcdef0.", "")
+                ("nolend", .Denied, "AWS does not let you send a temporary key to i-0123456789abcdef0.", "")
+                ("unused", .Auth, "i-0123456789abcdef0 did not accept the temporary key", "")
+            ]
+            for (profile, kind, said, run) in cases {
+                let login = live_login("ssm", root)
+                login.site.aws_profile = profile.clone()
+                let f = fault_of(mut w, login)
+                assert "$profile ${f.kind} ${f.message.starts_with(said)} ${f.detail}" == "$profile $kind true $run"
+            }
+            let login = live_login("ssm", root)
+            login.site.host = "i-0123456789abcdead"
+            assert fault_of(mut w, login).message.contains("is not connected to Systems Manager")
+            login = live_login("ssm", root)
+            login.site.port = 1
+            assert fault_of(mut w, login).message.contains("no SSH server answers on port 1 ")
+            // The key is remembered under the instance, and a stranger's is refused.
+            std.sys.Fs.remove("$root/ssm_hosts")?
+            login = live_login("ssm", root)
+            login.accept_host = false
+            assert fault_of(mut w, login).kind == .HostNew
+            login.accept_host = true
+            assert fault_of(mut w, login).message == ""
+            login.accept_host = false
+            assert fault_of(mut w, login).message == ""
+            let saved = std.sys.Fs.read_text("$root/ssm_hosts")?
+            assert saved.starts_with("i-0123456789abcdef0 ")
+            let other = std.sys.Fs.read_text("$root/ossh_other.pub")?.split(" ")
+            std.sys.write_text("$root/ssm_hosts", "i-0123456789abcdef0 ${other[0]} ${other[1]}\n")?
+            let second = Wire.open(Places { hosts: "$root/ssm_hosts", home: "/", keys: "$root/ssm_key" })
+            defer second.close()
+            let changed = fault_of(mut second, login)
+            assert "${changed.kind} ${changed.message}" == "FaultKind.HostChanged The host key of i-0123456789abcdef0 is not the one saved earlier."
+            // With a key of one's own nothing is lent.
+            login.site.key_file = "$root/ossh_user"
+            login.site.aws_profile = "nolend"
+            login.accept_host = true
+            std.sys.Fs.remove("$root/ssm_hosts")?
+            assert fault_of(mut second, login).message == ""
+        }
+    }
+}
+
+priv fn fault_of(mut w: Wire, login: Login) -> Fault needs { Net, std.sys.Clock } {
+    try {
+        let home = w.connect(login)?
+        let _ = w.list(login, home)?
+        fault(.Other, "")
+    } catch { Fault { kind, message, detail } => Fault { kind, message, detail } }
+}
+
+/// `.Other` stands for no fault at all.
+priv fn fault_kind(mut w: Wire, login: Login) -> FaultKind needs { Net, std.sys.Clock } {
+    try {
+        let home = w.connect(login)?
+        let _ = w.list(login, home)?
+        FaultKind.Other
+    } catch { Fault { kind, .. } => kind }
+}

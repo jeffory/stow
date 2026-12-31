@@ -1,0 +1,269 @@
+/// Connects the window to its workers and to macOS: starts the threads, carries jobs and
+/// replies, and performs the effects the model asks for.
+namespace stow
+
+/// Keychain service that holds the sites' passwords.
+priv const KEYCHAIN: str = "Stow"
+
+/// Which queue a job goes to. A tab always browses on the same worker, so that its requests stay
+/// in order and share a connection.
+priv fn queue_of(job: Job) -> u64 {
+    if job.op is .Transfer { .. } { return 4 }
+    if job.side == .Local { return 0 }
+    1 + job.login.site.id % 3
+}
+
+/// One local worker, three for browsing servers and three for transfers. Each blocks its thread
+/// inside libcurl, which is why there are seven and not one per request.
+pub fn work(
+    local: std.sync.Channel<Job>, a: std.sync.Channel<Job>, b: std.sync.Channel<Job>, c: std.sync.Channel<Job>, carry: std.sync.Channel<Job>, out: std.sync.Channel<Reply>, at: Places
+) needs { Net, Mac, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    std.tasks.parallel_for(7) { i =>
+        match i {
+            0 => serve(local, out, at)
+            1 => serve(a, out, at)
+            2 => serve(b, out, at)
+            3 => serve(c, out, at)
+            _ => serve(carry, out, at)
+        }
+    }
+}
+
+/// Delivers what has arrived and carries out what the model has asked for.
+pub fn pump(
+    mut m: Model, out: std.sync.Channel<Reply>, mut outbox: Vec<Job>, mut cmds: ui.Cmds<Msg>
+)
+    needs { Net, Mac, std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
+{
+    Net.wake_drain()
+    while true {
+        match out.try_recv() {
+            .Ok(reply) => m.receive(reply, mut cmds)
+            .Err(_) => break
+        }
+    }
+    finder(mut m, mut cmds)
+    watch_sometimes(mut m)
+    if m.busy() > 0 {
+        let moved = [std.num.max(0, Net.slot_now(i)).to_u64() for i in 0i32..3]
+        m.sample(std.perf.now_ns(), moved)
+    }
+    while m.effects.len() > 0 {
+        let effect = m.effects.remove(0) ?? { break }
+        perform(mut m, mut outbox, move effect, mut cmds)
+    }
+    keep_tunnels(m)
+}
+
+priv fn finder(mut m: Model, mut cmds: ui.Cmds<Msg>) needs { Mac, std.sys.Fs } {
+    let x = 0.0f32
+    let y = 0.0f32
+    match Mac.drop_poll(mut x, mut y) {
+        1 => cmds.send(.Finder { x, y, over: true })
+        2 => cmds.send(.Finder { x, y, over: false })
+        3 => {
+            let none: Vec<u8> = []
+            let buf: Vec<u8> = Vec.filled(Mac.drop_paths(mut none), 0u8)
+            let _ = Mac.drop_paths(mut buf)
+            let paths = std.text.from_utf8_lossy(buf).split("\0")
+            m.finder_drop(x, y, cargo_of(paths), mut cmds)
+        }
+        _ => {}
+    }
+}
+
+/// Looks up dropped paths; whatever has gone meanwhile is left out.
+pub fn cargo_of(paths: Vec<str>) -> Vec<Cargo> needs { std.sys.Fs } {
+    let out: Vec<Cargo> = []
+    for p in paths {
+        if p.len == 0 { continue }
+        let st = std.sys.Fs.stat(p) catch { _ => continue }
+        let name = leaf_name(p)
+        if !safe_name(name) { continue }
+        let dir = st.kind == .Dir
+        out.push(Cargo { source: p.clone(), name, dir, size: if dir { 0 } else { st.len } })
+    }
+    out
+}
+
+priv fn perform(mut m: Model, mut outbox: Vec<Job>, move effect: Effect, mut cmds: ui.Cmds<Msg>)
+    needs { Net, Mac, std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
+{
+    match move effect {
+        .Send { job } => outbox.push(job)
+        .Arm { slot } => Net.slot_arm(slot.to_i32())
+        .Cancel { slot } => Net.slot_cancel(slot.to_i32())
+        .Save => {
+            save(m) catch { e => m.say("Your sites could not be saved", disk_fault(e).message, .Danger, mut cmds) }
+        }
+        .Unlock { site, edit } => {
+            let none: Vec<u8> = []
+            let bytes = ui.desktop.CredentialHost.get(KEYCHAIN, "site-$site") catch {
+                ui.desktop.CredentialError.NotFound => none
+                _ => {
+                    m.say("The password could not be read", "The Keychain refused it. Edit the connection to enter it.", .Warning, mut cmds)
+                    none
+                }
+            }
+            let secret = std.text.from_utf8_lossy(bytes)
+            m.unlocked(site, secret, edit, mut cmds)
+        }
+        .Keep { site, secret } => {
+            if secret.len == 0 {
+                ui.desktop.CredentialHost.delete(KEYCHAIN, "site-$site") catch { _ => {} }
+            } else {
+                ui.desktop.CredentialHost.set(KEYCHAIN, "site-$site", secret) catch {
+                    _ => m.say("The password was not saved", "The Keychain refused it. You will be asked for it again.", .Warning, mut cmds)
+                }
+            }
+        }
+        .Forget { site } => ui.desktop.CredentialHost.delete(KEYCHAIN, "site-$site") catch { _ => {} }
+        .Copy { text } => {
+            if !ui.engine.host_clipboard_write(m.host, text) { m.say("Could not copy", "", .Danger, mut cmds) }
+        }
+        .Reveal { path } => ui.desktop.reveal_file(path) catch { _ => m.say("Finder could not show this", path, .Danger, mut cmds) }
+        .ChooseKey => {
+            let home = std.sys.home_dir() ?? "/"
+            let ssh = "$home/.ssh"
+            let start = if std.sys.Fs.exists(ssh) ?? false { ssh } else { home }
+            let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a private key"), prompt: .Some("Choose"), directory: .Some(start) }) catch { _ => .None }
+            if got is .Some(paths) { if paths.len() > 0 { m.key_chosen(paths[0]) } }
+        }
+        .ChooseEditor => {
+            let got = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Choose the app to edit files with"), prompt: .Some("Choose"), directory: .Some("/Applications"), allowed_extensions: ["app"]
+            }) catch { _ => .None }
+            let path = ""
+            if got is .Some(paths) { if paths.len() > 0 { path = trim_slash(paths[0]) } }
+            m.editor_chosen(path, mut cmds)
+        }
+        .MakeDesk { dir } => {
+            // Should this fail, the download into the folder does too, and says so.
+            make_desk(m.desk, dir) catch { _ => {} }
+        }
+        .Measure { edit } => {
+            let i = m.edit_at(edit) ?? { return }
+            let file = m.edits[i].file.clone()
+            let stamp = stamp_of(file) catch { _ => return }
+            m.measured(edit, print_of(file) catch { _ => return }, stamp)
+        }
+        .Discard { file, base } => discard(file, base) { dir => let _ = Mac.trash(dir) }
+        .Depart => {
+            let _ = watch(mut m, true)
+            m.leave(mut cmds)
+        }
+    }
+}
+
+pub fn load() -> Model needs { std.sys.Fs, std.sys.Env } {
+    let m = Model {}
+    let file = "${store_dir()}/sites.json"
+    let text = std.sys.Fs.read_text(file) catch { _ => return m }
+    let s = std.json.decode<Store>(text) catch { _ => {
+        // Set a damaged file aside, so that the next save cannot erase it.
+        std.sys.Fs.rename(file, "$file.damaged") catch { _ => {} }
+        return m
+    } }
+    m.sites = s.sites.clone()
+    m.next_id = std.num.max(1, s.next_id)
+    m.editor = s.editor.clone()
+    m.theme = poraui.theme.Theme.skin(if s.dark { .Dark } else { .Light }, .Cyan)
+    m
+}
+
+pub fn save(m: Model) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = store_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let store = Store { sites: m.sites.clone(), dark: m.theme.is_dark(), next_id: m.next_id, editor: m.editor.clone() }
+    std.sys.Fs.write_atomic("$dir/sites.json", std.json.encode(store))?
+}
+
+@derive(Copy, Eq)
+pub enum Win { Main }
+
+/// One turn of the window. Returns false once it has closed.
+pub fn turn(mut r: ui.app.Runner<Win, Msg>, mut m: Model,
+    local: std.sync.Channel<Job>, a: std.sync.Channel<Job>, b: std.sync.Channel<Job>, c: std.sync.Channel<Job>, carry: std.sync.Channel<Job>, out: std.sync.Channel<Reply>
+) -> bool
+    needs { Net, Mac, std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
+{
+    let outbox: Vec<Job> = []
+    let _ = Mac.drop_install()
+    m.host = r.window_handle(.Main)
+    if r.window(.Main) is .Some(info) {
+        m.w = info.w
+        m.h = info.h
+    }
+    let open = r.next(mut m,
+        { s, mut sh =>
+            let title = if s.tab() is .Some(t) { "${t.login.site.title()} – Stow" } else { "Stow" }
+            sh.window_with(.Main, title, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1240.0, h: 800.0 }, min: .Some(ui.Size { w: 940.0, h: 560.0 }) }
+                theme: if s.theme.is_dark() { .Dark } else { .Light }
+                capacity: 4096
+            })
+            // Closing waits for an answer only while there are copies that could be lost.
+            if s.edits.len() > 0 {
+                sh.on_close(.Leave)
+                sh.every("edits", std.time.millis(500), .Tick)
+            }
+            sh.fd(Net.wake_fd(), .Wake)
+            if s.busy() > 0 { sh.every("progress", std.time.millis(120), .Tick) }
+        },
+        { _, s, mut v => draw_window(s, mut v) },
+        { mut s, move msg, mut cmds =>
+            ui.App.on(mut s, msg, mut cmds)
+            pump(mut s, out, mut outbox, mut cmds)
+        })
+    for job in move outbox {
+        match queue_of(job) {
+            0 => { let _ = local.send(job) }
+            1 => { let _ = a.send(job) }
+            2 => { let _ = b.send(job) }
+            3 => { let _ = c.send(job) }
+            _ => { let _ = carry.send(job) }
+        }
+    }
+    open
+}
+
+/// Runs the app until its window closes or `between`, called after every turn, returns false.
+@inline
+pub fn run_app(mut r: ui.app.Runner<Win, Msg>, between: |mut ui.app.Runner<Win, Msg>, mut Model| -> bool)
+    needs { Net, Mac, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
+{
+    let _ = Net.init()
+    Mac.title_install(TITLE_H)
+    let local = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move local)
+    let a = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move a)
+    let b = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move b)
+    let c = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move c)
+    let carry = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move carry)
+    let out = std.sync.Channel.unbounded<Reply>()
+    defer std.sync.Channel.release(move out)
+    let at = places()
+    scope {
+        let pool = fork { work(local, a, b, c, carry, out, at) }
+        let m = load()
+        m.desk = desk_dir()
+        if sweep_desks(m.desk) > 0 {
+            m.toasts.push(poraui.Toast { key: "swept", title: "Edited files are in the Trash", detail: "Stow did not close properly last time. Files that were being edited have been moved there.", color: .Warning })
+        }
+        while turn(mut r, mut m, local, a, b, c, carry, out) && between(mut r, mut m) {}
+        r.close()
+        clear_desk(m)
+        Net.quit()
+        local.close()
+        a.close()
+        b.close()
+        c.close()
+        carry.close()
+        std.tasks.Task.join_ok(move pool)
+        forget_keys(at)
+    }
+}

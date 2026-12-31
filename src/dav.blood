@@ -1,0 +1,130 @@
+/// The part of WebDAV (RFC 4918) a file browser needs: what to ask for, and how to read the
+/// answer. Servers choose their own namespace prefixes, so names are compared without them.
+namespace stow
+
+/// Asks for the three properties shown, rather than everything the server knows.
+priv const DAV_ASK: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><propfind xmlns=\"DAV:\"><prop><resourcetype/><getcontentlength/><getlastmodified/></prop></propfind>"
+
+priv struct DavItem {
+    path: str = ""
+    dir: bool = false
+    size: u64 = 0
+    modified: i64 = 0
+}
+
+/// Where the tag that opens at `from` ends. A quoted attribute may hold a `>`.
+priv fn tag_end(xml: str, from: u64) -> u64 {
+    let bytes: [u8] = xml
+    let quote = 0u8
+    let i = from
+    while i < bytes.len {
+        let b = bytes[i]
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 62 {
+            return i
+        }
+        i += 1
+    }
+    bytes.len
+}
+
+/// Calls `f` for every tag with its name less the prefix, whether it closes an element, and the
+/// text since the tag before. An empty element counts as an opening and a closing tag.
+priv fn each_node(xml: str, f: |str, bool, str| -> ()) {
+    let text = 0u64
+    let at = 0u64
+    while true {
+        let open = xml.find_from("<", at) catch { _ => break }
+        if xml[open..xml.len].starts_with("<![CDATA[") {
+            at = (xml.find_from("]]>", open) catch { _ => break }) + 3
+            continue
+        }
+        let end = tag_end(xml, open)
+        if end == xml.len { break }
+        let inner: [u8] = xml[open + 1..end]
+        let closing = inner.len > 0 && inner[0] == 47
+        let from = if closing { 1u64 } else { 0 }
+        let to = from
+        while to < inner.len && inner[to] > 32 && inner[to] != 47 {
+            if inner[to] == 58 { from = to + 1 }
+            to += 1
+        }
+        let name = xml[open + 1 + from..open + 1 + to].clone()
+        f(name, closing, unescape(xml[text..open].trim()))
+        if !closing && inner.len > 0 && inner[inner.len - 1] == 47 { f(name, true, "") }
+        at = end + 1
+        text = at
+    }
+}
+
+/// The absolute path an `href` names; it may be a whole URL.
+priv fn href_path(href: str) -> str {
+    let from = 0u64
+    if find_at(href, "://") is .Some(at) { from = href.find_from("/", at + 3) ?? href.len }
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, href[from..href.len])
+    trim_slash(out)
+}
+
+/// The contents of the folder `path` from a PROPFIND of depth one, or nothing when the answer
+/// does not describe a folder.
+pub fn parse_multistatus(xml: str, path: str, offset: i64) -> Option<Vec<Entry>> {
+    let items: Vec<DavItem> = []
+    let it = DavItem {}
+    each_node(xml) { name, closing, said =>
+        if name == "response" {
+            if closing { items.push(DavItem { path: it.path.clone(), dir: it.dir, size: it.size, modified: it.modified }) }
+            it = DavItem {}
+        } else if name == "collection" {
+            it.dir = true
+        } else if closing && said.len > 0 {
+            // Properties the server lacks are listed too, but empty.
+            match name {
+                "href" => { if it.path.len == 0 { it.path = href_path(said) } }
+                "getcontentlength" => it.size = num(said) ?? 0
+                "getlastmodified" => {
+                    let t = parse_http_time(said)
+                    it.modified = if t == 0 { 0 } else { t + offset }
+                }
+                _ => {}
+            }
+        }
+    }
+    // The folder describes itself too. Behind a proxy that rewrites paths it goes by another
+    // name, and is then the one with the shortest.
+    let want = trim_slash(path)
+    let base = 0u64
+    for i in 0..items.len() {
+        if items[i].path == want {
+            base = i
+            break
+        }
+        if items[i].path.len < items[base].path.len { base = i }
+    }
+    if items.len() == 0 || !items[base].dir { return .None }
+    let top = items[base].path.clone()
+    let out: Vec<Entry> = []
+    for e in items {
+        if e.path == top || parent_path(e.path) != top { continue }
+        let name = leaf_name(e.path)
+        if safe_name(name) { out.push(Entry { name, dir: e.dir, size: if e.dir { 0 } else { e.size }, modified: e.modified }) }
+    }
+    .Some(out)
+}
+
+/// The first failure in the answer to a request that covered several files, or zero.
+pub fn multistatus_failure(xml: str) -> i64 {
+    let found = 0i64
+    each_node(xml) { name, closing, said =>
+        if closing && name == "status" && found == 0 {
+            let parts = said.split(" ")
+            let code = if parts.len() > 1 { (num(parts[1]) ?? 0).to_i64() } else { 0 }
+            // 424 only says that something else failed.
+            if code >= 400 && code != 424 { found = code }
+        }
+    }
+    found
+}

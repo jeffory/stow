@@ -1,0 +1,140 @@
+/// The interface's own rules, without a window or a server.
+namespace stow
+
+priv fn sample_pane(path: str) -> Pane {
+    let p = Pane { path: path.clone(), entries: [
+        Entry { name: "site", dir: true }, Entry { name: "b.txt", size: 20 }, Entry { name: "a.txt", size: 30 }, Entry { name: "c.txt", size: 10 }
+    ] }
+    p.arrange()
+    p
+}
+
+/// One connected tab, showing the same four entries on both sides: site, a.txt, b.txt, c.txt.
+priv fn sample_app() -> Model {
+    let m = Model {}
+    m.tabs.push(Tab { id: 7, login: Login { site: Site { id: 3, host: "h" } }, phase: .Ready, panes: [sample_pane("/l"), sample_pane("/r")] })
+    m
+}
+
+priv fn send(mut m: Model, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    ui.App.on(mut m, msg, mut cmds)
+}
+
+priv fn press(mut m: Model, side: Side, row: u64, mods: ui.Mods) {
+    let r = m.pane_rect(side)
+    let y = r.y + HEAD_H + COLS_H + row.to_f32() * ROW_H + 5.0
+    send(mut m, .Press { side, row, x: r.x + 20.0, y, mods, clicks: 1 })
+}
+
+priv fn picked(m: Model, side: Side) -> str {
+    let t = m.tab() ?? { return "" }
+    let all = [n.clone() for n in t.panes[side.ix()].picked.items()]
+    all.sort()
+    std.text.join(all, " ")
+}
+
+test "shift and command clicks keep their selection when the button is released" {
+    let m = sample_app()
+    press(mut m, .Local, 1, ui.Mods {})
+    send(mut m, .Drop)
+    press(mut m, .Local, 3, ui.Mods { shift: true })
+    send(mut m, .Drop)
+    assert picked(m, .Local) == "a.txt b.txt c.txt"
+    press(mut m, .Local, 2, ui.Mods { cmd: true })
+    send(mut m, .Drop)
+    assert picked(m, .Local) == "a.txt c.txt"
+    // A plain click on one of them leaves only that one.
+    press(mut m, .Local, 1, ui.Mods {})
+    assert picked(m, .Local) == "a.txt c.txt"
+    send(mut m, .Drop)
+    assert picked(m, .Local) == "a.txt"
+}
+
+test "a drag needs some travel, then aims at folders and the other pane" {
+    let m = sample_app()
+    press(mut m, .Local, 1, ui.Mods {})
+    let from = m.pane_rect(.Local)
+    let to = m.pane_rect(.Remote)
+    let top = to.y + HEAD_H + COLS_H
+    send(mut m, .Drag { x: from.x + 21.0, y: from.y + HEAD_H + COLS_H + ROW_H + 5.0 })
+    assert m.aim() is .None
+    send(mut m, .Drag { x: to.x + 50.0, y: top + 5.0 })
+    assert m.aim() == .Some(Aim { side: .Remote, folder: .Some(0), ok: true })
+    send(mut m, .Drag { x: to.x + 50.0, y: top + ROW_H + 5.0 })
+    assert m.aim() == .Some(Aim { side: .Remote, folder: .None, ok: true })
+    // Its own pane only takes it into a folder.
+    send(mut m, .Drag { x: from.x + 50.0, y: top + ROW_H + 5.0 })
+    assert m.aim() == .Some(Aim { side: .Local, folder: .None, ok: false })
+    send(mut m, .Drag { x: from.x + 50.0, y: top + 5.0 })
+    assert m.aim() == .Some(Aim { side: .Local, folder: .Some(0), ok: true })
+}
+
+test "end goes to the last row even when nothing is selected" {
+    let m = sample_app()
+    send(mut m, .Step { by: 1000000000, extend: false })
+    assert picked(m, .Remote) == "c.txt"
+    let n = sample_app()
+    send(mut n, .Step { by: 1, extend: false })
+    assert picked(n, .Remote) == "site"
+}
+
+test "sorting keeps folders first and filtering ignores case" {
+    let m = sample_app()
+    send(mut m, .Order { side: .Remote, column: .Size })
+    let t = m.tab() ?? { return }
+    let p = t.panes[1].clone()
+    let shown = [p.entries[i].name.clone() for i in p.rows]
+    assert std.text.join(shown, " ") == "site a.txt b.txt c.txt" || std.text.join(shown, " ") == "site c.txt b.txt a.txt"
+    p.filter = "B.T"
+    p.arrange()
+    assert p.rows.len() == 1 && p.entries[p.rows[0]].name == "b.txt"
+}
+
+test "full addresses" {
+    let f = Form {}
+    assert f.paste_address("sftp://me%40x:p%3Aw@example.com:2200/srv/a%20b")
+    assert f.site.protocol == .Sftp && f.site.user == "me@x" && f.secret.text == "p:w"
+    assert f.site.host == "example.com" && f.port == "2200" && f.site.path == "/srv/a b"
+    let s = Form {}
+    assert s.paste_address("s3://bucket")
+    assert s.site.protocol == .S3 && s.site.bucket == "bucket"
+    let e = Form {}
+    assert e.paste_address("ftps://h:21/") && e.site.protocol == .Ftps
+    let n = Form {}
+    assert !n.paste_address("example.com")
+    let d = Form {}
+    assert d.paste_address("davs://cloud.example.com/remote.php/dav/files/me")
+    assert d.site.protocol == .Dav && d.site.host == "cloud.example.com" && d.site.path == "/remote.php/dav/files/me"
+}
+
+test "a web address is an endpoint for s3 and a server for webdav" {
+    let s = Form { site: Site { protocol: .S3, host: "https://minio.example.com" }, secret: Secret {} }
+    s.site.user = "k"
+    s.secret.set("x")
+    assert s.finish() is .Some(login) && login.site.protocol == .S3 && login.site.host == "https://minio.example.com"
+    let d = Form { site: Site { protocol: .Dav, host: "http://nas.local:5005/home" } }
+    assert d.finish() is .Some(login) && login.site.protocol == .DavPlain && login.site.host == "nas.local" && login.site.port == 5005 && login.site.path == "/home"
+}
+
+test "a typed address is taken apart once it is complete" {
+    let m = Model { dialog: .Connect { form: Form {} } }
+    let text = "sftp://demo@host:22/site"
+    for i in 1..text.len + 1 { send(mut m, .FormText { field: .Host, value: text[0..i].clone() }) }
+    if m.dialog is .Connect { form } {
+        let f = form.clone()
+        assert f.site.host == text
+        f.secret.set("x")
+        assert f.finish() is .Some(login) && login.site.host == "host" && login.site.user == "demo" && login.site.path == "/site"
+    } else { assert false }
+}
+
+test "speed is an average while the first buffers fill" {
+    let m = sample_app()
+    let work = Move { to: .Remote, source: "/l/a", target: "/r/a", dir: false, size: 100000000 }
+    m.transfers.push(Transfer { id: 1, name: "a", login: Login { site: Site {} }, work, stage: .Running, bytes: 100000000 })
+    m.sample(1000000000, [0, 0, 0])
+    m.sample(1100000000, [5000000, 0, 0])
+    m.sample(2000000000, [10000000, 0, 0])
+    assert m.transfers[0].rate == 10000000.0
+}

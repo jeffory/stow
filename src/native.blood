@@ -1,0 +1,50 @@
+/// Bindings to native/stow_net.h and native/stow_mac.h.
+namespace stow
+
+/// The libcurl shim and the command line helpers. Handles are thread-confined; everything else is
+/// thread-safe.
+pub shareable extern service Net {
+    fn init() -> i32 = "stow_net_init"
+    fn version(mut out: [u8]) -> u64 = "stow_net_version"
+    fn easy_new() -> u64 = "stow_easy_new"
+    fn easy_free(h: u64) = "stow_easy_free"
+    fn easy_reset(h: u64) = "stow_easy_reset"
+    fn easy_str(h: u64, opt: i32, s: [u8]) -> i32 = "stow_easy_str"
+    fn easy_long(h: u64, opt: i32, v: i64) -> i32 = "stow_easy_long"
+    fn easy_list(h: u64, opt: i32, s: [u8]) -> i32 = "stow_easy_list"
+    fn easy_trust(h: u64, accept_new: i32) = "stow_easy_trust"
+    fn easy_perform(h: u64, mode: i32, path: [u8], slot: i32) -> i32 = "stow_easy_perform"
+    fn easy_body_len(h: u64) -> u64 = "stow_easy_body_len"
+    fn easy_body(h: u64, mut out: [u8]) -> u64 = "stow_easy_body"
+    fn easy_status(h: u64) -> i64 = "stow_easy_status"
+    fn easy_text(h: u64, what: i32, mut out: [u8]) -> u64 = "stow_easy_text"
+    fn easy_host_key_state(h: u64) -> i32 = "stow_easy_host_key_state"
+    fn slot_arm(slot: i32) = "stow_slot_arm"
+    fn slot_cancel(slot: i32) = "stow_slot_cancel"
+    fn slot_cancelled(slot: i32) -> i32 = "stow_slot_cancelled"
+    fn slot_now(slot: i32) -> i64 = "stow_slot_now"
+    fn quit() = "stow_net_quit"
+    fn tool_run(words: [u8], seconds: i32, slot: i32) -> i32 = "stow_tool_run"
+    fn tool_text(mut out: [u8]) -> u64 = "stow_tool_text"
+    fn tunnel_hold(key: [u8]) -> i32 = "stow_tunnel_hold"
+    fn tunnel_release(id: i32) = "stow_tunnel_release"
+    fn tunnel_port(id: i32, words: [u8], slot: i32) -> i32 = "stow_tunnel_port"
+    fn tunnel_heard(id: i32, s: [u8]) -> i32 = "stow_tunnel_heard"
+    fn tunnel_drop(id: i32) = "stow_tunnel_drop"
+    fn tunnel_keep(keys: [u8]) = "stow_tunnel_keep"
+    fn tunnel_claim(id: i32, seconds: i32, slot: i32) -> i32 = "stow_tunnel_claim"
+    fn tunnel_lent(id: i32, ok: i32) = "stow_tunnel_lent"
+    fn wake_fd() -> i32 = "stow_wake_fd"
+    fn wake() = "stow_wake"
+    fn wake_drain() = "stow_wake_drain"
+}
+
+/// Finder drops, the title strip, the Trash and the Dock.
+pub shareable extern service Mac {
+    fn drop_install() -> i32 = "stow_drop_install"
+    fn drop_poll(mut x: f32, mut y: f32) -> i32 = "stow_drop_poll"
+    fn drop_paths(mut out: [u8]) -> u64 = "stow_drop_paths"
+    fn title_install(height: f32) = "stow_title_install"
+    fn trash(path: [u8]) -> i32 = "stow_trash"
+    fn attention() = "stow_attention"
+}

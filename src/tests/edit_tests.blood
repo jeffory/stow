@@ -1,0 +1,231 @@
+/// Editing server files in another app, without a window, a server or an editor.
+namespace stow
+
+/// Answers the newest job as a worker would.
+priv fn answer(mut m: Model, move outcome: Outcome) {
+    let cmds = ui.Cmds.new<Msg>()
+    let id = m.pending[m.pending.len() - 1].id
+    m.receive(Reply { id, outcome }, mut cmds)
+}
+
+/// The sample app with b.txt of the server downloaded and open in an editor.
+priv fn editing() -> Model {
+    let m = sample_app()
+    m.editor = "/Applications/Some Editor.app"
+    m.desk = "/desk/1-2"
+    press(mut m, .Remote, 2, ui.Mods {})
+    send(mut m, .Drop)
+    send(mut m, .Do { action: .Edit })
+    answer(mut m, .Seen { there: true, size: 20, modified: 5 })
+    answer(mut m, .Finished { files: 1, bytes: 20, skipped: 0 })
+    if m.edits.len() == 1 { m.measured(m.edits[0].id, 100, Stamp { at: 1, len: 20 }) }
+    m.effects.clear()
+    m
+}
+
+priv fn asking(m: Model) -> bool { m.dialog is .Upload { .. } }
+
+priv fn uploads(m: Model) -> u64 {
+    let n = 0u64
+    for t in m.transfers { if t.edit != 0 && t.work.to == .Remote { n += 1 } }
+    n
+}
+
+test "editing downloads a private copy and opens it" {
+    let m = editing()
+    assert m.edits.len() == 1
+    let e = m.edits[0].clone()
+    assert e.path == "/r/b.txt" && e.name == "b.txt" && e.stage == .Open && !e.unsent()
+    assert e.file == "/desk/1-2/${e.id}/b.txt"
+    assert m.pending[m.pending.len() - 1].errand is .Launch
+    // Asking for it again only brings the same copy back.
+    send(mut m, .Do { action: .Edit })
+    assert m.edits.len() == 1 && m.transfers.len() == 1
+}
+
+test "a save asks first, and only an answer uploads" {
+    let m = editing()
+    let id = m.edits[0].id
+    assert m.saved(id, 101)
+    assert asking(m) && uploads(m) == 0
+    // More saves do not pile up more questions.
+    assert !m.saved(id, 102)
+    send(mut m, .Dismiss)
+    assert !asking(m) && uploads(m) == 0 && m.edits[0].unsent()
+    // Saving the same text again is not news, a different one is.
+    assert !m.saved(id, 102) && !asking(m)
+    assert m.saved(id, 103) && asking(m)
+    send(mut m, .Confirm)
+    assert !asking(m) && m.edits[0].stage == .Checking && uploads(m) == 0
+    answer(mut m, .Seen { there: true, size: 20, modified: 5 })
+    assert m.edits[0].stage == .Sending && uploads(m) == 1
+    answer(mut m, .Finished { files: 1, bytes: 21, skipped: 0 })
+    assert !m.edits[0].unsent()
+    answer(mut m, .Seen { there: true, size: 21, modified: 9 })
+    assert m.edits[0].stage == .Open && m.edits[0].theirs == .Some(Mark { size: 21, modified: 9 })
+}
+
+test "undoing back to the server's text leaves nothing to upload" {
+    let m = editing()
+    let id = m.edits[0].id
+    assert m.saved(id, 101)
+    send(mut m, .Dismiss)
+    assert !m.saved(id, 100) && !m.edits[0].unsent()
+}
+
+test "a file changed by someone else is not overwritten without a second question" {
+    for there in [true, false] {
+        let m = editing()
+        let id = m.edits[0].id
+        let _ = m.saved(id, 101)
+        send(mut m, .Confirm)
+        answer(mut m, .Seen { there, size: 77, modified: 8 })
+        assert asking(m) && uploads(m) == 0
+        assert m.edits[0].doubt == (if there { Doubt.Changed } else { Doubt.Gone })
+        send(mut m, .Dismiss)
+        assert uploads(m) == 0 && m.edits[0].unsent() && m.edits[0].doubt == .None
+        // The row under "Editing" asks again, and the check is made again.
+        send(mut m, .EditRow { edit: id })
+        assert asking(m)
+        send(mut m, .Confirm)
+        assert m.edits[0].stage == .Checking
+        answer(mut m, .Seen { there, size: 77, modified: 8 })
+        send(mut m, .Confirm)
+        assert uploads(m) == 1
+    }
+}
+
+test "a save during the upload is asked about once it is over" {
+    let m = editing()
+    let id = m.edits[0].id
+    let _ = m.saved(id, 101)
+    send(mut m, .Confirm)
+    answer(mut m, .Seen { there: true, size: 20, modified: 5 })
+    let _ = m.saved(id, 102)
+    assert !asking(m)
+    answer(mut m, .Finished { files: 1, bytes: 21, skipped: 0 })
+    answer(mut m, .Seen { there: true, size: 21, modified: 9 })
+    assert m.edits[0].unsent() && asking(m)
+}
+
+test "a failed upload keeps the changes and can be tried again" {
+    let m = editing()
+    let id = m.edits[0].id
+    let _ = m.saved(id, 101)
+    send(mut m, .Confirm)
+    answer(mut m, .Failed { fault: fault(.Offline, "gone") })
+    assert m.edits[0].stage == .Open && m.edits[0].unsent() && uploads(m) == 0
+    send(mut m, .EditRow { edit: id })
+    send(mut m, .Confirm)
+    answer(mut m, .Seen { there: true, size: 20, modified: 5 })
+    answer(mut m, .Failed { fault: fault(.Offline, "gone") })
+    assert m.edits[0].stage == .Open && m.edits[0].unsent()
+    let failed = m.transfers[m.transfers.len() - 1].id
+    send(mut m, .Retry { transfer: failed })
+    // The broken upload may have changed the file, so there is nothing to compare it with.
+    assert m.edits[0].stage == .Sending && uploads(m) == 1
+}
+
+test "a failed download leaves no edit behind" {
+    let m = sample_app()
+    m.editor = "/E.app"
+    press(mut m, .Remote, 2, ui.Mods {})
+    send(mut m, .Drop)
+    send(mut m, .Do { action: .Edit })
+    answer(mut m, .Seen { there: true, size: 20, modified: 5 })
+    answer(mut m, .Failed { fault: fault(.Denied, "no") })
+    assert m.edits.len() == 0
+    send(mut m, .Retry { transfer: m.transfers[0].id })
+    assert m.edits.len() == 1 && m.transfers.len() == 0
+}
+
+test "the first edit asks for an editor and then goes on" {
+    let m = sample_app()
+    press(mut m, .Remote, 2, ui.Mods {})
+    send(mut m, .Drop)
+    send(mut m, .Do { action: .Edit })
+    assert m.edits.len() == 0 && m.edit_next
+    let cmds = ui.Cmds.new<Msg>()
+    m.editor_chosen("", mut cmds)
+    assert m.edits.len() == 0 && !m.edit_next
+    send(mut m, .Do { action: .Edit })
+    m.editor_chosen("/E.app", mut cmds)
+    assert m.edits.len() == 1 && m.editor == "/E.app"
+}
+
+test "folders are not edited, and files of this mac are only opened" {
+    let m = sample_app()
+    m.editor = "/E.app"
+    press(mut m, .Remote, 0, ui.Mods {})
+    send(mut m, .Drop)
+    send(mut m, .Do { action: .Edit })
+    assert m.edits.len() == 0 && m.pending.len() == 0
+    press(mut m, .Local, 1, ui.Mods {})
+    send(mut m, .Drop)
+    send(mut m, .Do { action: .Edit })
+    assert m.edits.len() == 0 && m.pending.len() == 1 && m.pending[0].errand is .Launch
+}
+
+test "stopping and quitting ask when something was not uploaded" {
+    let m = editing()
+    let id = m.edits[0].id
+    let cmds = ui.Cmds.new<Msg>()
+    m.leave(mut cmds)
+    assert m.dialog is .None && cmds.len() > 0
+    let _ = m.saved(id, 101)
+    send(mut m, .Dismiss)
+    let more = ui.Cmds.new<Msg>()
+    m.leave(mut more)
+    assert m.dialog is .Leave
+    send(mut m, .Dismiss)
+    send(mut m, .StopEdit { edit: id })
+    assert m.dialog is .Abandon { .. } && m.edits.len() == 1
+    send(mut m, .Confirm)
+    assert m.edits.len() == 0 && m.dialog is .None
+}
+
+test "settings from before there were editors still load" {
+    let s = std.json.decode<Store>("{\"sites\":[],\"dark\":false,\"next_id\":4}")?
+    assert s.next_id == 4 && s.editor == ""
+}
+
+// On disk
+
+test "a save counts once the file holds still" {
+    provide { std.sys.MemFs } {
+        let m = editing()
+        let file = m.edits[0].file.clone()
+        make_desk(m.desk, parent_path(file))?
+        std.sys.write_text(file, "one")?
+        m.measured(m.edits[0].id, print_of(file)?, stamp_of(file)?)
+        let _ = watch(mut m, false)
+        assert !asking(m)
+        std.sys.write_text(file, "one two")?
+        let _ = watch(mut m, false)
+        assert !asking(m)
+        // Still being written.
+        std.sys.write_text(file, "one two three")?
+        let _ = watch(mut m, false)
+        assert !asking(m)
+        let _ = watch(mut m, false)
+        assert asking(m) && m.edits[0].unsent()
+    }
+}
+
+test "only copies the server also has are deleted" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/trash")?
+        for changed in [false, true] {
+            let dir = if changed { "/desk/1-2/8" } else { "/desk/1-2/7" }
+            make_desk("/desk/1-2", dir)?
+            std.sys.write_text("$dir/f", "text")?
+            let base = print_of("$dir/f")?
+            // Saved after the last look: nobody has been asked yet.
+            if changed { std.sys.write_text("$dir/f", "text, and more")? }
+            discard("$dir/f", base) { d => std.sys.Fs.rename(d, "/trash/${leaf_name(d)}") catch { _ => {} } }
+            assert !std.sys.Fs.exists(dir)?
+        }
+        assert !std.sys.Fs.exists("/trash/7")?
+        assert std.sys.Fs.read_text("/trash/8/f")? == "text, and more"
+    }
+}

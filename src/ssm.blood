@@ -1,0 +1,189 @@
+/// SFTP to EC2 instances through AWS Systems Manager. The AWS command line forwards a local port to
+/// the instance's SSH server, and EC2 Instance Connect lets a temporary key in for a minute.
+namespace stow
+
+priv const TOOL_FAILED: i32 = -1
+priv const TOOL_CANCELLED: i32 = -2
+priv const TOOL_TIMEOUT: i32 = -3
+priv const TOOL_MISSING: i32 = -4
+
+/// AWS takes a lent key back after 60 seconds, and logging in takes a few of those.
+priv const KEY_SECONDS: i32 = 45
+
+/// `i-…` for EC2, `mi-…` for other machines that Systems Manager looks after.
+pub fn is_instance(id: str) -> bool {
+    let at = id.find("-") ?? { return false }
+    if (id[0..at] != "i" && id[0..at] != "mi") || id.len < at + 9 { return false }
+    let digits: [u8] = id[at + 1..id.len]
+    for b in digits { if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false } }
+    true
+}
+
+/// Whether to log in with a key of Stow's own that AWS passes on.
+pub fn Site.borrows_key(s: Site) -> bool { s.ssm && s.key_file.len == 0 }
+
+/// Connections with the same name here share a tunnel. Empty for a site that needs none.
+pub fn Site.tunnel(s: Site) -> str {
+    if !s.ssm || s.protocol != .Sftp { return "" }
+    "${s.aws_profile}\n${s.aws_region}\n${s.host}\n${s.ssh_port()}\n${s.user}"
+}
+
+priv fn Site.ssh_port(s: Site) -> u64 { if s.port == 0 { 22 } else { s.port } }
+
+/// An AWS command as the native side takes it, with the site's profile and region.
+priv fn aws_words(site: Site, words: [str]) -> str {
+    let all: Vec<str> = ["aws"]
+    for w in words { all.push(w.clone()) }
+    if site.aws_profile.len > 0 { all.push("--profile=${site.aws_profile}") }
+    if site.aws_region.len > 0 { all.push("--region=${site.aws_region}") }
+    std.text.join(all, "\0")
+}
+
+pub fn forward_words(site: Site) -> str {
+    aws_words(site, [
+        "ssm", "start-session", "--target=${site.host}", "--document-name=AWS-StartPortForwardingSession"
+        "--parameters={\"portNumber\":[\"${site.ssh_port()}\"]}"
+    ])
+}
+
+priv fn lend_words(site: Site, public_key: str) -> str {
+    aws_words(site, [
+        "ec2-instance-connect", "send-ssh-public-key", "--instance-id=${site.host}", "--instance-os-user=${site.user}"
+        "--ssh-public-key=file://$public_key"
+    ])
+}
+
+/// What the AWS command line said, in words the person can act on. `detail` is a command to run.
+pub fn aws_fault(site: Site, status: i32, said: str, lending: bool) -> Fault {
+    let who = site.host
+    let with = if site.aws_profile.len > 0 { " --profile ${site.aws_profile}" } else { "" }
+    if status == TOOL_CANCELLED { return fault(.Cancelled, "Cancelled.") }
+    if status == TOOL_MISSING {
+        return Fault { kind: .Other, message: "Connecting through Session Manager needs the AWS command line tool. Install it with this command, then try again.", detail: "brew install awscli" }
+    }
+    if said.contains("SessionManagerPlugin is not found") {
+        return Fault { kind: .Other, message: "The AWS command line tool needs its Session Manager plugin. Install it with this command, then try again.", detail: "brew install --cask session-manager-plugin" }
+    }
+    if said.contains("MFA code") {
+        return Fault { kind: .Auth, message: "This AWS profile asks for an MFA code. Enter it in Terminal with this command, then try again.", detail: "aws sts get-caller-identity$with" }
+    }
+    if status == TOOL_TIMEOUT { return fault(.Offline, "AWS did not open a session to $who in time.") }
+    if said.contains("could not be found") && said.contains("config profile") {
+        return Fault { kind: .Auth, message: "This Mac has no AWS profile named “${if site.aws_profile.len > 0 { site.aws_profile.clone() } else { "default" }}”. This command lists the ones it has:", detail: "aws configure list-profiles" }
+    }
+    if said.contains("aws login") { return Fault { kind: .Auth, message: "Your AWS login has expired. Log in with this command, then try again.", detail: "aws login$with" } }
+    if said.contains("SSO") || said.contains("Token has expired and refresh failed") {
+        return Fault { kind: .Auth, message: "Your AWS login has expired. Log in with this command, then try again.", detail: "aws sso login$with" }
+    }
+    if said.contains("(ExpiredToken") || said.contains("(RequestExpired") { return fault(.Auth, "Your AWS credentials have expired. Renew them, then try again.") }
+    if said.contains("Unable to locate credentials") {
+        return Fault { kind: .Auth, message: "This Mac has no AWS credentials for this connection. Name a profile that has some, or set them up:", detail: "aws configure$with" }
+    }
+    if said.contains("(UnrecognizedClient") || said.contains("(InvalidClientTokenId") || said.contains("(InvalidSignature") {
+        return fault(.Auth, "AWS did not accept the credentials of this profile.")
+    }
+    if said.contains("must specify a region") { return fault(.Other, "The AWS profile names no region. Edit the connection and enter the one $who is in.") }
+    if said.contains("Could not connect to the endpoint") { return fault(.Offline, "AWS could not be reached. Check the region and your internet connection.") }
+    if said.contains("(AccessDenied") || said.contains("(UnauthorizedOperation") {
+        return if lending {
+            fault(.Denied, "AWS does not let you send a temporary key to $who. Ask for the permission ec2-instance-connect:SendSSHPublicKey, or choose a private key that ${site.user} already accepts.")
+        } else {
+            fault(.Denied, "AWS does not let you open a session to $who. Ask for the permission ssm:StartSession on it, with the document AWS-StartPortForwardingSession.")
+        }
+    }
+    if said.contains("(TargetNotConnected") {
+        return fault(.Offline, "$who is not connected to Systems Manager. Check that it is running, that the region is right, and that its role allows Systems Manager.")
+    }
+    if said.contains("(EC2InstanceNotFound") || said.contains("(InvalidInstance") { return fault(.Missing, "AWS knows no instance $who in this region.") }
+    if said.contains("(EC2InstanceState") || said.contains("(EC2InstanceUnavailable") { return fault(.Offline, "$who is not running.") }
+    let last = ""
+    for line in said.lines() { if line.trim().len > 0 { last = line.trim().clone() } }
+    let what = if lending { "AWS did not pass on the temporary key" } else { "AWS did not open a session to $who" }
+    fault(.Other, if last.len > 0 { "$what: $last" } else { "$what." })
+}
+
+priv fn tool_said() -> str needs { Net } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Net.tool_text(mut buf)
+    let got: [u8] = buf
+    std.text.from_utf8_lossy(got[0..n])
+}
+
+/// Holds the site's tunnel, which keeps it open, until the next `let_go`.
+priv fn Wire.hold(mut w: Wire, site: Site) needs { Net } fails { Fault } {
+    let key = site.tunnel()
+    if w.tunnel >= 0 && w.tunnel_key == key { return }
+    w.let_go()
+    let id = Net.tunnel_hold(key)
+    if id < 0 { fail fault(.Other, "Too many connections through Session Manager are open. Close a tab and try again.") }
+    w.tunnel = id
+    w.tunnel_key = key
+}
+
+pub fn Wire.let_go(mut w: Wire) needs { Net } {
+    if w.tunnel >= 0 { Net.tunnel_release(w.tunnel) }
+    w.tunnel = -1
+}
+
+/// Points the handle at the tunnel's local end. The URL still names the instance, so its host key
+/// is remembered under that name whatever the port is this time.
+pub fn Wire.through(mut w: Wire, site: Site) needs { Net } fails { Fault } {
+    w.hold(site)?
+    let port = Net.tunnel_port(w.tunnel, forward_words(site), w.slot)
+    if port <= 0 { fail aws_fault(site, port, tool_said(), false) }
+    let _ = Net.easy_list(w.h, OPT_CONNECT_TO, "${site.host}:${site.ssh_port()}:127.0.0.1:$port")
+    w.route = "${w.tunnel_key}\n$port"
+    if site.borrows_key() && (w.fresh || !w.reached.contains(w.route)) { let _ = w.lend(site)? }
+}
+
+/// Sends the public half of Stow's key to the instance unless that has just been done.
+pub fn Wire.lend(mut w: Wire, site: Site) -> bool needs { Net } fails { Fault } {
+    if Net.tunnel_claim(w.tunnel, KEY_SECONDS, w.slot) == 0 { return false }
+    let ok = 0i32
+    defer Net.tunnel_lent(w.tunnel, ok)
+    let file = w.lent_key()
+    if !w.keyed.contains(file) {
+        // Another worker may have made it already, which ssh-keygen finds out by reading it.
+        let shown = Net.tool_run("ssh-keygen\0-y\0-P\0\0-f\0$file", 20, w.slot)
+        if shown != 0 {
+            let made = Net.tool_run("ssh-keygen\0-q\0-t\0ed25519\0-N\0\0-C\0stow\0-f\0$file", 20, w.slot)
+            if made == TOOL_CANCELLED { fail fault(.Cancelled, "Cancelled.") }
+            if made != 0 { fail fault(.Other, "A temporary key could not be made: ${tool_said().trim()}") }
+        }
+        w.keyed.insert(file.clone())
+    }
+    let sent = Net.tool_run(lend_words(site, "$file.pub"), 30, w.slot)
+    if sent != 0 { fail aws_fault(site, sent, tool_said(), true) }
+    ok = 1
+    true
+}
+
+/// One key per tunnel and run of the app.
+pub fn Wire.lent_key(w: Wire) -> str { "${w.keys}-${w.tunnel}" }
+
+/// Explains a failure that has to do with the way in. Nothing if it is an ordinary one.
+pub fn Wire.explain_tunnel(w: Wire, site: Site, rc: i32) -> Option<Fault> needs { Net } {
+    if rc == 67 && site.borrows_key() {
+        return .Some(fault(.Auth, "${site.host} did not accept the temporary key for ${site.user}. Check the user name. If the instance does not have EC2 Instance Connect, choose a private key it accepts."))
+    }
+    if rc != 78 && rc != 60 && rc != 67 && rc != 42 && Net.tunnel_heard(w.tunnel, "Connection to destination port failed") == 1 {
+        return .Some(fault(.Offline, "The session to ${site.host} opened, but no SSH server answers on port ${site.ssh_port()} there."))
+    }
+    .None
+}
+
+/// Ends the tunnels no tab, transfer or edited file needs any more.
+pub fn keep_tunnels(m: Model) needs { Net } {
+    let keys: Vec<str> = []
+    for t in m.tabs { if t.login.site.ssm { keys.push(t.login.site.tunnel()) } }
+    for t in m.transfers {
+        if t.login.site.ssm && (t.stage == .Queued || t.stage == .Running) { keys.push(t.login.site.tunnel()) }
+    }
+    Net.tunnel_keep(std.text.join(keys, "\0"))
+}
+
+pub fn forget_keys(at: Places) needs { std.sys.Fs } {
+    for i in 0u64..16 {
+        for end in ["", ".pub"] { std.sys.Fs.remove("${at.keys}-$i$end") catch { _ => {} } }
+    }
+}

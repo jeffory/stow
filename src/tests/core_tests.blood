@@ -1,0 +1,136 @@
+namespace stow
+
+priv const NOW: i64 = 1798700000 // 2026-12-31T06:53:20
+
+test "unix listing keeps odd names, links and years" {
+    let text = "total 8\r\ndrwxr-xr-x   2 owner    wheel          64 Dec 30 22:27 empty\r\n-rw-r--r--   1 owner    wheel           2 Dec 30 22:27  spaced  name.txt\r\nlrwxrwxrwx 1 a b 7 Jan  5  2024 link -> /etc/x\r\n-rw-r--r-- 1 ftp 42 Feb 01 2023 nogroup.bin\r\n-rw-r--r-- 1 a b 1 Dec 31 23:00 next.txt\r\ndrwxr-xr-x 2 a b 64 Dec 30 22:27 ..\r\n"
+    let e = parse_list(text, NOW)
+    assert e.len() == 5
+    assert e[0].name == "empty" && e[0].dir
+    assert e[0].modified == 1798669620
+    assert e[1].name == " spaced  name.txt" && e[1].size == 2
+    assert e[2].name == "link" && e[2].link && !e[2].dir
+    assert e[2].modified == 1704412800
+    assert e[3].name == "nogroup.bin" && e[3].size == 42
+    assert e[4].modified == 1798758000
+}
+
+test "unix listing puts a future month in last year" {
+    let e = parse_list("-rw-r--r-- 1 a b 1 Dec 30 10:00 x\n", 1768000000)
+    assert e[0].modified == 1767088800
+}
+
+test "dos listing" {
+    let e = parse_list("07-15-26  03:04PM       <DIR>          My Folder\r\n12-01-2025  12:30AM                 1234 a b.txt\r\n", NOW)
+    assert e.len() == 2
+    assert e[0].dir && e[0].name == "My Folder"
+    assert e[0].modified == 1784127840
+    assert e[1].size == 1234 && e[1].name == "a b.txt"
+    assert e[1].modified == 1764549000
+}
+
+test "mlsd listing skips self and parent and shifts to local time" {
+    let e = parse_mlsd("type=cdir;modify=20261230222717; .\r\ntype=pdir; ..\r\nModify=20261230222717;Size=2;Type=file;  lead.txt\r\ntype=dir;size=64; d; e\r\nbroken\r\n", 3600)
+    assert e.len() == 2
+    assert e[0].name == " lead.txt" && e[0].size == 2
+    assert e[0].modified == 1798669637 + 3600
+    assert e[1].name == "d; e" && e[1].dir && e[1].size == 0
+}
+
+test "hostile names never become paths" {
+    assert !safe_name("..") && !safe_name("a/b") && !safe_name("") && !safe_name("x\r\nDELE y")
+    assert safe_name("naïve café & co.txt")
+    assert parse_list("-rw-r--r-- 1 a b 1 Dec 30 10:00 ../../etc/passwd\n", NOW).len() == 0
+}
+
+test "paths" {
+    assert parent_path("/a/b/") == "/a"
+    assert parent_path("/a") == "/"
+    assert parent_path("/") == "/"
+    assert leaf_name("/a/b c/") == "b c"
+    assert child_path("/", "a") == "/a"
+    assert child_path("/x", "a") == "/x/a"
+    assert trim_slash("a//b/") == "/a/b"
+    assert split_bucket("/b/k/x") == ("b", "k/x")
+    assert split_bucket("/b") == ("b", "")
+    assert split_bucket("/") == ("", "")
+}
+
+test "free names keep the extension" {
+    assert free_name("a.txt", false) { n => n == "a 2.txt" } == "a 3.txt"
+    assert free_name(".env", false) { _ => false } == ".env 2"
+    assert free_name("v1.2", true) { _ => false } == "v1.2 2"
+}
+
+test "s3 page" {
+    let xml = "<ListBucketResult><NextContinuationToken>a&amp;b==</NextContinuationToken><Contents><Key>p%2F</Key><Size>0</Size></Contents><Contents><Key>p%2Fna%C3%AFve+%26%20co.txt</Key><LastModified>2026-12-30T22:27:23.000Z</LastModified><Size>21</Size></Contents><CommonPrefixes><Prefix>p%2Fsub%2F</Prefix></CommonPrefixes></ListBucketResult>"
+    let page = parse_objects(xml, "p/", 0)
+    assert page.next == "a&b=="
+    assert page.entries.len() == 2
+    assert page.entries[0].name == "sub" && page.entries[0].dir
+    assert page.entries[1].name == "naïve & co.txt" && page.entries[1].size == 21
+    assert page.entries[1].modified == 1798669643
+}
+
+test "s3 errors and entities" {
+    let xml = "<Error><Code>NoSuchKey</Code><Message><![CDATA[a & b]]></Message></Error>"
+    assert parse_s3_error(xml) is .Some(("NoSuchKey", "a & b"))
+    assert parse_s3_error("<x/>") is .None
+    assert unescape("&lt;a&#34;&#xe9;&bogus;&") == "<a\"é&"
+}
+
+test "webdav listing from apache" {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:ns0="DAV:">
+<D:response xmlns:lp1="DAV:" xmlns:lp2="http://apache.org/dav/props/>">
+<D:href>/srv/a%20b/</D:href>
+<D:propstat><D:prop><lp1:resourcetype><D:collection/></lp1:resourcetype><lp1:getlastmodified>Wed, 30 Dec 2026 22:27:23 GMT</lp1:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+</D:response>
+<D:response><D:href>/srv/a%20b/na%c3%afve+%26amp;%20co.txt</D:href>
+<D:propstat><D:prop><lp1:resourcetype/><lp1:getcontentlength>21</lp1:getcontentlength><lp1:getlastmodified>Wed, 30 Dec 2026 22:27:23 GMT</lp1:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+<D:response><D:href>/srv/a%20b/sub/</D:href><D:propstat><D:prop><lp1:resourcetype><D:collection/></lp1:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+<D:response><D:href>/srv/a%20b/..%2f..%2fetc</D:href></D:response>
+</D:multistatus>"#
+    let e = parse_multistatus(xml, "/srv/a b", 3600) ?? []
+    assert e.len() == 2
+    assert e[0].name == "naïve+&amp; co.txt" && e[0].size == 21 && !e[0].dir
+    assert e[0].modified == 1798669643 + 3600
+    assert e[1].name == "sub" && e[1].dir && e[1].modified == 0
+}
+
+test "webdav listing with a default namespace, missing properties and whole addresses" {
+    let xml = "<multistatus xmlns='DAV:'><response><href>https://h:1/dav/x/</href><propstat><prop><resourcetype><collection /></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat><propstat><prop><getcontentlength/></prop><status>HTTP/1.1 404 Not Found</status></propstat></response><response><href><![CDATA[https://h:1/dav/x/f]]></href><propstat><prop><getcontentlength>7</getcontentlength></prop></propstat><propstat><prop><getcontentlength/><getlastmodified/></prop><status>HTTP/1.1 404 Not Found</status></propstat></response></multistatus>"
+    // Asked for by another path than the server uses for itself, as behind a proxy.
+    for path in ["/dav/x", "/files/x/"] {
+        let e = parse_multistatus(xml, path, 0) ?? []
+        assert e.len() == 1 && e[0].name == "f" && e[0].size == 7
+    }
+}
+
+test "webdav answers that are not folders" {
+    assert parse_multistatus("<html><body>Hello</body></html>", "/", 0) is .None
+    assert parse_multistatus("<a:multistatus><a:response><a:href>/f</a:href><a:propstat><a:prop><a:resourcetype/></a:prop></a:propstat></a:response></a:multistatus>", "/f", 0) is .None
+    for cut in ["", "<", "<a", "</", "<>", "</>", "<![CDATA[", "<a b='>"] { assert parse_multistatus(cut, "/", 0) is .None }
+}
+
+test "webdav partial failures" {
+    let xml = "<D:multistatus><D:response><D:href>/a/</D:href><D:status>HTTP/1.1 424 Failed Dependency</D:status></D:response><D:response><D:href>/a/b</D:href><D:status>HTTP/1.1 423 Locked</D:status></D:response></D:multistatus>"
+    assert multistatus_failure(xml) == 423
+    assert multistatus_failure("<D:multistatus><D:response><D:status>HTTP/1.1 200 OK</D:status></D:response></D:multistatus>") == 0
+}
+
+test "http dates" {
+    assert parse_http_time("Wed, 30 Dec 2026 22:27:23 GMT") == 1798669643
+    assert parse_http_time("yesterday") == 0
+    assert parse_http_time("2026-12-30T22:27:23.000000Z") == 0
+}
+
+test "addresses on the wire" {
+    let site = Site { protocol: .Dav, host: "h" }
+    assert url_for(site, "/a b/c", true) == "https://h/a%20b/c/"
+    site.port = 8443
+    assert url_for(site, "/", true) == "https://h:8443/"
+    assert url_for(Site { protocol: .DavPlain, host: "::1" }, "/x", false) == "http://[::1]/x"
+    assert url_for(Site { protocol: .Sftp, host: "h" }, "/x", false) == "sftp://h:22/x"
+    assert url_for(Site { protocol: .Ftps, host: "h" }, "/x", true) == "ftp://h:21/%2Fx/"
+}

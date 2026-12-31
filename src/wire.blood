@@ -1,0 +1,616 @@
+/// One worker's libcurl handle and the remote file operations built on it.
+namespace stow
+
+priv const OPT_URL: i32 = 10002
+priv const OPT_LOW_SPEED_LIMIT: i32 = 19
+priv const OPT_LOW_SPEED_TIME: i32 = 20
+priv const OPT_HTTPHEADER: i32 = 10023
+priv const OPT_KEYPASSWD: i32 = 10026
+priv const OPT_QUOTE: i32 = 10028
+priv const OPT_CUSTOMREQUEST: i32 = 10036
+priv const OPT_FAILONERROR: i32 = 45
+priv const OPT_SSL_VERIFYPEER: i32 = 64
+priv const OPT_FRESH_CONNECT: i32 = 74
+priv const OPT_CONNECTTIMEOUT: i32 = 78
+priv const OPT_SSL_VERIFYHOST: i32 = 81
+priv const OPT_HTTPAUTH: i32 = 107
+priv const OPT_USE_SSL: i32 = 119
+priv const OPT_FTP_SKIP_PASV_IP: i32 = 137
+priv const OPT_FTP_FILEMETHOD: i32 = 138
+priv const OPT_SSH_AUTH_TYPES: i32 = 151
+priv const OPT_SSH_PRIVATE_KEYFILE: i32 = 10153
+priv const OPT_COPYPOSTFIELDS: i32 = 10165
+priv const OPT_USERNAME: i32 = 10173
+priv const OPT_PASSWORD: i32 = 10174
+priv const OPT_SSH_KNOWNHOSTS: i32 = 10183
+priv const OPT_TCP_KEEPALIVE: i32 = 213
+priv const OPT_CONNECT_TO: i32 = 10243
+priv const OPT_AWS_SIGV4: i32 = 10305
+
+priv const TO_MEMORY: i32 = 0
+priv const TO_FILE: i32 = 1
+priv const FROM_FILE: i32 = 2
+priv const NO_BODY: i32 = 3
+
+/// S3 takes at most 5 GiB in one PUT or COPY.
+priv const S3_SINGLE_LIMIT: u64 = 5368709120
+
+/// Paths the workers need, read from the environment once.
+@derive(Eq)
+pub struct Places {
+    pub hosts: str
+    pub home: str
+    /// How the files of temporary login keys start.
+    pub keys: str = ""
+}
+
+pub struct Wire {
+    priv h: u64
+    /// The app's own known_hosts, apart from the one `ssh` keeps.
+    priv hosts: str
+    pub home: str
+    /// Seconds east of UTC, for servers that send UTC.
+    priv offset: i64
+    priv trusting: bool = false
+    /// Sites that answered MLSD with "unknown command".
+    priv plain_list: Set<u64>
+    /// WebDAV sites that want Digest rather than Basic authentication.
+    priv digest: Set<u64>
+    /// WebDAV sites this worker has already reached, so that `digest` is right for them.
+    priv met: Set<u64>
+    /// The last failure looked like a reused connection the server had dropped.
+    priv stale: bool = false
+    priv fresh: bool = false
+    /// Progress slot of the transfer under way, which can cancel the way in as well; -1 for none.
+    pub slot: i32 = -1
+    priv keys: str
+    /// The tunnel held, its name, and where it comes out now.
+    priv tunnel: i32 = -1
+    priv tunnel_key: str = ""
+    priv route: str = ""
+    /// Routes a login has worked on, and key files known to exist.
+    priv reached: Set<str>
+    priv keyed: Set<str>
+}
+
+pub fn Wire.open(places: Places) -> Wire needs { Net, std.sys.Clock } {
+    let _ = Net.init()
+    Wire {
+        h: Net.easy_new()
+        hosts: places.hosts.clone()
+        home: places.home.clone()
+        offset: zone_offset()
+        plain_list: Set.new()
+        digest: Set.new()
+        met: Set.new()
+        keys: places.keys.clone()
+        reached: Set.new()
+        keyed: Set.new()
+    }
+}
+
+pub fn Wire.close(mut w: Wire) needs { Net } {
+    w.let_go()
+    Net.easy_free(w.h)
+}
+
+/// Seconds east of UTC right now.
+pub fn zone_offset() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+}
+
+pub fn fault(kind: FaultKind, message: str) -> Fault { Fault { kind, message: message.clone() } }
+
+priv fn Wire.text(w: Wire, what: i32) -> str needs { Net } {
+    let buf: Vec<u8> = Vec.filled(512, 0u8)
+    let n = Net.easy_text(w.h, what, mut buf)
+    let got: [u8] = buf
+    std.text.from_utf8_lossy(got[0..n])
+}
+
+priv fn encode_path(path: str) -> str {
+    let out = ""
+    let first = true
+    for part in path.split("/") {
+        if !first { out.push("/") }
+        first = false
+        std.enc.push_percent(mut out, part, .Component)
+    }
+    out
+}
+
+/// The URL of an absolute path. The leading slash is escaped for FTP, where a URL path is
+/// otherwise relative to the login directory.
+pub fn url_for(site: Site, path: str, dir: bool) -> str {
+    let port = if site.port == 0 { site.protocol.default_port() } else { site.port }
+    let host = if site.host.contains(":") && !site.host.starts_with("[") { "[${site.host}]" } else { site.host.clone() }
+    let p = trim_slash(path)
+    let tail = if p == "/" { "" } else { encode_path(p[1..p.len]) }
+    let lead = if site.protocol.is_ftp() { "/%2F" } else { "/" }
+    let slash = if dir && tail.len > 0 { "/" } else { "" }
+    // A WebDAV server compares this address with the Host header, which leaves out the usual port.
+    let at = if site.protocol.is_dav() && port == site.protocol.default_port() { "" } else { ":$port" }
+    "${site.protocol.scheme()}://$host$at$lead$tail$slash"
+}
+
+priv fn Wire.begin(mut w: Wire, login: Login) needs { Net } fails { Fault } {
+    if w.h == 0 { fail fault(.Other, "libcurl could not be loaded.") }
+    let site = login.site
+    Net.easy_reset(w.h)
+    w.trusting = login.accept_host
+    Net.easy_trust(w.h, if login.accept_host { 1 } else { 0 })
+    w.num(OPT_CONNECTTIMEOUT, 15)
+    w.num(OPT_LOW_SPEED_LIMIT, 1)
+    w.num(OPT_LOW_SPEED_TIME, 60)
+    w.num(OPT_TCP_KEEPALIVE, 1)
+    if w.fresh { w.num(OPT_FRESH_CONNECT, 1) }
+    if site.insecure_tls {
+        w.num(OPT_SSL_VERIFYPEER, 0)
+        w.num(OPT_SSL_VERIFYHOST, 0)
+    }
+    match site.protocol {
+        .Sftp => {
+            if Net.init() & 2 == 0 {
+                fail fault(.Other, "This Mac's libcurl has no SFTP support. Install Homebrew's with “brew install curl”, then reopen Stow.")
+            }
+            w.set(OPT_SSH_KNOWNHOSTS, w.hosts)
+            w.set(OPT_USERNAME, site.user)
+            if site.ssm { w.through(site)? }
+            if site.borrows_key() {
+                w.num(OPT_SSH_AUTH_TYPES, 1)
+                w.set(OPT_SSH_PRIVATE_KEYFILE, w.lent_key())
+            } else if site.key_file.len > 0 {
+                let file = if site.key_file.starts_with("~/") { "${w.home}/${site.key_file[2..site.key_file.len]}" } else { site.key_file.clone() }
+                w.num(OPT_SSH_AUTH_TYPES, 1)
+                w.set(OPT_SSH_PRIVATE_KEYFILE, file)
+                if login.secret.len > 0 { w.set(OPT_KEYPASSWD, login.secret) }
+            } else if login.secret.len > 0 {
+                w.num(OPT_SSH_AUTH_TYPES, 2 | 8)
+                w.set(OPT_PASSWORD, login.secret)
+            } else {
+                w.num(OPT_SSH_AUTH_TYPES, 1 | 16)
+            }
+        }
+        .S3 => {
+            if site.user.len > 0 {
+                w.set(OPT_AWS_SIGV4, "aws:amz:${site.aws_region}:s3")
+                w.set(OPT_USERNAME, site.user)
+                w.set(OPT_PASSWORD, login.secret)
+            }
+        }
+        .Dav | .DavPlain => {
+            if site.user.len > 0 {
+                w.num(OPT_HTTPAUTH, if w.digest.contains(site.id) { 2 } else { 1 })
+                w.set(OPT_USERNAME, site.user)
+                w.set(OPT_PASSWORD, login.secret)
+            }
+        }
+        .Ftp | .Ftps | .FtpsImplicit => {
+            w.num(OPT_FTP_FILEMETHOD, 3)
+            w.num(OPT_FTP_SKIP_PASV_IP, 1)
+            w.set(OPT_USERNAME, if site.user.len > 0 { site.user } else { "anonymous" })
+            w.set(OPT_PASSWORD, if site.user.len > 0 { login.secret } else { "anonymous@" })
+            if site.protocol != .Ftp { w.num(OPT_USE_SSL, 3) }
+        }
+    }
+}
+
+priv fn Wire.set(w: Wire, opt: i32, value: str) needs { Net } { let _ = Net.easy_str(w.h, opt, value) }
+priv fn Wire.num(w: Wire, opt: i32, value: i64) needs { Net } { let _ = Net.easy_long(w.h, opt, value) }
+
+priv fn Wire.perform(mut w: Wire, site: Site, mode: i32, file: str, slot: i32) needs { Net } fails { Fault } {
+    let rc = Net.easy_perform(w.h, mode, file, slot)
+    // A connection that had been dropped is made anew, by when the key may have run out.
+    if rc == 67 && site.borrows_key() && w.lend(site)? { rc = Net.easy_perform(w.h, mode, file, slot) }
+    if site.ssm {
+        if rc == 0 { w.reached.insert(w.route.clone()) }
+        // A Mac that has slept can be left with a tunnel that leads nowhere.
+        if rc == 7 || rc == 28 { Net.tunnel_drop(w.tunnel) }
+    }
+    w.stale = rc == 52 || rc == 55 || rc == 56 || rc == 8
+    if rc != 0 { fail w.explain(site, rc, file) }
+}
+
+priv fn Wire.body(w: Wire) -> str needs { Net } {
+    let bytes: Vec<u8> = Vec.filled(Net.easy_body_len(w.h), 0u8)
+    let _ = Net.easy_body(w.h, mut bytes)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// What went wrong, in words the person can act on.
+priv fn Wire.explain(w: Wire, site: Site, rc: i32, file: str) -> Fault needs { Net } {
+    if rc >= 1000 {
+        let why = match rc - 1000 {
+            1 => "macOS does not allow it"
+            2 => "the file or its folder is missing"
+            13 => "permission denied"
+            22 => "it is not a regular file"
+            28 => "the disk is full"
+            _ => "error ${rc - 1000}"
+        }
+        return fault(.Other, "Could not use ${leaf_name(file)}: $why.")
+    }
+    if site.ssm { if w.explain_tunnel(site, rc) is .Some(f) { return f.clone() } }
+    let host = if site.host.len > 0 { site.host.clone() } else { "Amazon S3" }
+    if site.protocol == .Sftp {
+        let state = Net.easy_host_key_state(w.h)
+        // Once the person has accepted a new host, whatever failed next is the real reason.
+        if state == 1 && !w.trusting {
+            return Fault { kind: .HostNew, message: "$host has not been seen before.", detail: w.text(2) }
+        }
+        if state == 2 {
+            return Fault { kind: .HostChanged, message: "The host key of $host is not the one saved earlier.", detail: w.text(2) }
+        }
+    }
+    let said = w.text(0)
+    match rc {
+        6 => fault(.Offline, "$host could not be found. Check the server name.")
+        7 => fault(.Offline, "$host refused the connection. Check the port and that the server is running.")
+        28 => fault(.Offline, "$host did not answer in time.")
+        8 => fault(.Offline, "$host sent an unexpected reply.")
+        52 => fault(.Offline, "$host closed the connection.")
+        55 => fault(.Offline, "The connection to $host was lost.")
+        56 => fault(.Offline, "The connection to $host was lost.")
+        67 => fault(.Auth, "$host did not accept the user name and password.")
+        79 => fault(.Offline, "$host ended the SSH connection before the login was complete.")
+        60 => fault(.Certificate, "The certificate of $host is not trusted: $said")
+        64 => fault(.Certificate, "$host does not offer an encrypted connection.")
+        35 => fault(.Certificate, "No secure connection to $host: $said")
+        42 => fault(.Cancelled, "Cancelled.")
+        78 => fault(.Missing, "No such file or folder.")
+        9 => fault(.Denied, "$host does not allow this, or the folder does not exist.")
+        21 => fault(.Denied, "$host refused: $said")
+        25 => fault(.Denied, "$host refused the upload: $said")
+        _ => fault(.Other, "$said.")
+    }
+}
+
+// FTP and SFTP
+
+/// Runs protocol commands on the control connection without transferring anything.
+priv fn Wire.command(mut w: Wire, login: Login, lines: [str]) needs { Net } fails { Fault } {
+    w.begin(login)?
+    w.set(OPT_URL, url_for(login.site, "/", true))
+    for line in lines {
+        let bytes: [u8] = line
+        for b in bytes { if b < 32 { fail fault(.Other, "This name has characters the protocol cannot carry.") } }
+        let _ = Net.easy_list(w.h, OPT_QUOTE, line)
+    }
+    w.perform(login.site, NO_BODY, "", -1)?
+}
+
+/// A path as an argument of libcurl's SFTP commands.
+priv fn quoted(path: str) -> str {
+    let escaped = path.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+/// Opens the connection and returns the directory to start in.
+pub fn Wire.connect(mut w: Wire, login: Login) -> str needs { Net } fails { Fault } {
+    let site = login.site
+    if site.path.len > 0 { return trim_slash(site.path) }
+    if site.protocol == .S3 { return if site.bucket.len > 0 { "/${site.bucket}" } else { "/" } }
+    if site.protocol.is_dav() { return "/" }
+    w.begin(login)?
+    let port = if site.port == 0 { site.protocol.default_port() } else { site.port }
+    w.set(OPT_URL, "${site.protocol.scheme()}://${site.host}:$port/")
+    w.perform(site, NO_BODY, "", -1)?
+    trim_slash(w.text(1))
+}
+
+pub fn Wire.list(mut w: Wire, login: Login, path: str) -> Vec<Entry> needs { Net, std.sys.Clock } fails { Fault } {
+    w.stale = false
+    try { return w.list_once(login, path)? } catch {
+        Fault { kind, message, detail } => { if !w.stale { fail Fault { kind, message, detail } } }
+    }
+    // An idle control connection was dropped by the server: start a new one, once.
+    w.fresh = true
+    defer w.fresh = false
+    w.list_once(login, path)?
+}
+
+priv fn Wire.list_once(mut w: Wire, login: Login, path: str) -> Vec<Entry> needs { Net, std.sys.Clock } fails { Fault } {
+    let site = login.site
+    if site.protocol == .S3 { return w.s3_list(login, path)? }
+    if site.protocol.is_dav() { return w.dav_list(login, path)? }
+    if site.protocol.is_ftp() && !w.plain_list.contains(site.id) {
+        w.begin(login)?
+        w.set(OPT_URL, url_for(site, path, true))
+        w.set(OPT_CUSTOMREQUEST, "MLSD")
+        let known = true
+        try { w.perform(site, TO_MEMORY, "", -1)? } catch {
+            Fault { kind, message, detail } => {
+                let status = Net.easy_status(w.h)
+                if status < 500 || status > 504 { fail Fault { kind, message, detail } }
+                known = false
+            }
+        }
+        if known { return parse_mlsd(w.body(), w.offset) }
+        w.plain_list.insert(site.id)
+    }
+    w.begin(login)?
+    w.set(OPT_URL, url_for(site, path, true))
+    w.perform(site, TO_MEMORY, "", -1)?
+    parse_list(w.body(), std.time.wall_ns() / 1000000000 + w.offset)
+}
+
+pub fn Wire.make_dir(mut w: Wire, login: Login, path: str) needs { Net } fails { Fault } {
+    match login.site.protocol {
+        .S3 => {
+            let (bucket, key) = split_bucket(path)
+            if key.len == 0 { fail fault(.Denied, "Buckets are created in your provider's console.") }
+            let _ = w.s3(login, "PUT", bucket, "$key/", "", [])?
+        }
+        .Sftp => w.command(login, ["mkdir ${quoted(path)}"])?
+        .Dav | .DavPlain => {
+            let status = w.dav(login, "MKCOL", path, true, [], TO_MEMORY, "", -1)?
+            if status == 405 { fail fault(.Denied, "${leaf_name(path)} already exists.") }
+            w.dav_check(login.site, status, path)?
+        }
+        .Ftp | .Ftps | .FtpsImplicit => w.command(login, ["MKD $path"])?
+    }
+}
+
+pub fn Wire.rename(mut w: Wire, login: Login, from: str, to: str, dir: bool) needs { Net, std.sys.Clock } fails { Fault } {
+    match login.site.protocol {
+        .S3 => w.s3_rename(login, from, to, dir)?
+        .Sftp => w.command(login, ["rename ${quoted(from)} ${quoted(to)}"])?
+        .Dav | .DavPlain => {
+            let target = "Destination: ${url_for(login.site, to, dir)}"
+            let status = w.dav(login, "MOVE", from, dir, [target, "Overwrite: F"], TO_MEMORY, "", -1)?
+            if status == 412 { fail fault(.Denied, "${leaf_name(to)} already exists.") }
+            w.dav_check(login.site, status, from)?
+        }
+        .Ftp | .Ftps | .FtpsImplicit => w.command(login, ["RNFR $from", "RNTO $to"])?
+    }
+}
+
+/// Deletes a file, or a folder with everything in it. Links are removed, never followed.
+pub fn Wire.remove(mut w: Wire, login: Login, path: str, dir: bool) needs { Net, std.sys.Clock } fails { Fault } {
+    if trim_slash(path) == "/" { fail fault(.Denied, "The top folder cannot be deleted.") }
+    // WebDAV deletes a folder with its contents in one request.
+    if dir && !login.site.protocol.is_dav() {
+        for e in w.list(login, path)? { w.remove(login, child_path(path, e.name), e.dir)? }
+    }
+    match login.site.protocol {
+        .S3 => {
+            let (bucket, key) = split_bucket(path)
+            if key.len == 0 { fail fault(.Denied, "Buckets are deleted in your provider's console.") }
+            let _ = w.s3(login, "DELETE", bucket, if dir { "$key/" } else { key }, "", [])?
+        }
+        .Sftp => w.command(login, [if dir { "rmdir ${quoted(path)}" } else { "rm ${quoted(path)}" }])?
+        .Dav | .DavPlain => {
+            let status = w.dav(login, "DELETE", path, dir, [], TO_MEMORY, "", -1)?
+            w.dav_check(login.site, status, path)?
+        }
+        .Ftp | .Ftps | .FtpsImplicit => w.command(login, [if dir { "RMD $path" } else { "DELE $path" }])?
+    }
+}
+
+pub fn Wire.download(mut w: Wire, login: Login, path: str, file: str, slot: i32) needs { Net } fails { Fault } {
+    if login.site.protocol.is_dav() {
+        let status = w.dav(login, "GET", path, false, [], TO_FILE, file, slot)?
+        return w.dav_check(login.site, status, path)?
+    }
+    w.begin(login)?
+    if login.site.protocol == .S3 {
+        let (bucket, key) = split_bucket(path)
+        w.set(OPT_URL, s3_url(login.site, bucket, key, ""))
+        w.num(OPT_FAILONERROR, 1)
+        try { w.perform(login.site, TO_FILE, file, slot)? } catch {
+            Fault { kind, message, detail } => {
+                let status = Net.easy_status(w.h)
+                if status == 403 { fail fault(.Denied, "You may not read ${leaf_name(path)}.") }
+                if status == 404 { fail fault(.Missing, "${leaf_name(path)} no longer exists.") }
+                fail Fault { kind, message, detail }
+            }
+        }
+        return
+    }
+    w.set(OPT_URL, url_for(login.site, path, false))
+    w.perform(login.site, TO_FILE, file, slot)?
+}
+
+pub fn Wire.upload(mut w: Wire, login: Login, file: str, path: str, size: u64, slot: i32) needs { Net } fails { Fault } {
+    if login.site.protocol.is_dav() {
+        // Settle how to log in first: a refused upload may have sent the whole file for nothing.
+        if login.site.user.len > 0 && !w.met.contains(login.site.id) {
+            let _ = w.dav(login, "PROPFIND", parent_path(path), true, ["Depth: 0"], TO_MEMORY, "", -1)?
+        }
+        let status = w.dav(login, "PUT", path, false, [], FROM_FILE, file, slot)?
+        return w.dav_check(login.site, status, path)?
+    }
+    w.begin(login)?
+    if login.site.protocol == .S3 {
+        if size > S3_SINGLE_LIMIT { fail fault(.Other, "${leaf_name(file)} is over 5 GB, the most S3 takes in one upload.") }
+        let (bucket, key) = split_bucket(path)
+        if key.len == 0 { fail fault(.Denied, "Open a bucket before uploading files.") }
+        w.set(OPT_URL, s3_url(login.site, bucket, key, ""))
+        let _ = Net.easy_list(w.h, OPT_HTTPHEADER, "Expect:")
+        w.perform(login.site, FROM_FILE, file, slot)?
+        return w.s3_check()?
+    }
+    w.set(OPT_URL, url_for(login.site, path, false))
+    w.perform(login.site, FROM_FILE, file, slot)?
+}
+
+// WebDAV
+
+/// Sends one request and returns the HTTP status, whatever it is. Basic authentication is tried
+/// first and Digest when that is refused.
+priv fn Wire.dav(
+    mut w: Wire, login: Login, method: str, path: str, dir: bool, headers: [str], mode: i32, file: str, slot: i32
+) -> i64 needs { Net } fails { Fault } {
+    let site = login.site
+    let status = 0i64
+    let again = false
+    while true {
+        w.begin(login)?
+        w.set(OPT_URL, url_for(site, path, dir))
+        for line in headers { let _ = Net.easy_list(w.h, OPT_HTTPHEADER, line) }
+        match method {
+            "GET" => w.num(OPT_FAILONERROR, 1)
+            "PUT" => {}
+            "PROPFIND" => {
+                w.set(OPT_COPYPOSTFIELDS, DAV_ASK)
+                w.set(OPT_CUSTOMREQUEST, method)
+                let _ = Net.easy_list(w.h, OPT_HTTPHEADER, "Content-Type: application/xml; charset=utf-8")
+            }
+            _ => w.set(OPT_CUSTOMREQUEST, method)
+        }
+        // The server may work on a large folder or file for minutes before it answers.
+        if method != "GET" && method != "PROPFIND" { w.num(OPT_LOW_SPEED_TIME, 600) }
+        try { w.perform(site, mode, file, slot)? } catch {
+            Fault { kind, message, detail } => {
+                // A refusal says more than the broken connection that may come with it.
+                if kind == .Cancelled || Net.easy_status(w.h) < 400 { fail Fault { kind, message, detail } }
+            }
+        }
+        status = Net.easy_status(w.h)
+        if status != 401 {
+            w.met.insert(site.id)
+            break
+        }
+        if site.user.len == 0 { break }
+        if !w.digest.remove(site.id) { w.digest.insert(site.id) }
+        if again { break }
+        again = true
+    }
+    status
+}
+
+/// Turns a WebDAV status into a fault about `path`.
+priv fn Wire.dav_check(w: Wire, site: Site, status: i64, path: str) needs { Net } fails { Fault } {
+    let host = site.host
+    let name = leaf_name(path)
+    let code = if status == 207 { multistatus_failure(w.body()) } else { status }
+    if code < 300 { return }
+    if status == 207 { fail fault(.Denied, "$host could not do this for everything in $name (HTTP $code).") }
+    if code < 400 { fail fault(.Other, "$host redirects to another address. Check the server, port and encryption.") }
+    match code {
+        401 => fail fault(.Auth, if site.user.len > 0 { "$host did not accept the user name and password." } else { "$host asks for a user name and password." })
+        403 => fail fault(.Denied, "$host does not allow this for $name.")
+        404 => fail fault(.Missing, "$name does not exist on $host.")
+        405 => fail fault(.Denied, "$host does not allow this for $name.")
+        409 => fail fault(.Missing, "The folder for $name does not exist on $host.")
+        413 => fail fault(.Denied, "$name is larger than $host accepts.")
+        423 => fail fault(.Denied, "$name is locked on $host.")
+        507 => fail fault(.Denied, "$host has no space left.")
+        _ => fail fault(.Other, "$host answered with HTTP $code.")
+    }
+}
+
+priv fn Wire.dav_list(mut w: Wire, login: Login, path: str) -> Vec<Entry> needs { Net } fails { Fault } {
+    let site = login.site
+    let status = w.dav(login, "PROPFIND", path, true, ["Depth: 1"], TO_MEMORY, "", -1)?
+    if status == 207 {
+        let .Some(entries) = parse_multistatus(w.body(), path, w.offset) else { fail fault(.Missing, "${leaf_name(path)} is not a folder.") }
+        return entries
+    }
+    if status < 300 || status == 405 || status == 501 {
+        fail fault(.Other, "${site.host} does not offer WebDAV at $path. Set the folder to start in, such as /remote.php/webdav.")
+    }
+    w.dav_check(site, status, path)?
+    []
+}
+
+// S3
+
+priv fn s3_url(site: Site, bucket: str, key: str, query: str) -> str {
+    let base = if site.host.len == 0 { "https://s3.${site.aws_region}.amazonaws.com" }
+        else if site.host.contains("://") { site.host.clone() }
+        else { "https://${site.host}" }
+    if base.ends_with("/") { base = base[0..base.len - 1].clone() }
+    if site.port != 0 { base.push(":${site.port}") }
+    let path = encode_path(key)
+    let q = if query.len > 0 { "?$query" } else { "" }
+    if bucket.len == 0 { return "$base/$q" }
+    if site.virtual_host {
+        let at = (base.find("://") ?? 0) + 3
+        return "${base[0..at]}$bucket.${base[at..base.len]}/$path$q"
+    }
+    "$base/$bucket/$path$q"
+}
+
+/// Turns an HTTP failure into a fault carrying the service's own message.
+priv fn Wire.s3_check(w: Wire) needs { Net } fails { Fault } {
+    let status = Net.easy_status(w.h)
+    let body = w.body()
+    let said = parse_s3_error(body)
+    if status < 300 && said is .None { return }
+    match said {
+        .Some((code, message)) => {
+            let kind = match code {
+                "InvalidAccessKeyId" => FaultKind.Auth
+                "SignatureDoesNotMatch" => FaultKind.Auth
+                "AccessDenied" => FaultKind.Denied
+                "NoSuchBucket" => FaultKind.Missing
+                "NoSuchKey" => FaultKind.Missing
+                _ => FaultKind.Other
+            }
+            if code == "InvalidAccessKeyId" { fail fault(kind, "The access key ID is not known to this service.") }
+            if code == "SignatureDoesNotMatch" { fail fault(kind, "The secret access key is wrong.") }
+            fail fault(kind, if message.len > 0 { message } else { code })
+        }
+        .None => {
+            if status == 403 { fail fault(.Denied, "Access denied.") }
+            fail fault(.Other, "The service answered with HTTP $status.")
+        }
+    }
+}
+
+priv fn Wire.s3(mut w: Wire, login: Login, method: str, bucket: str, key: str, query: str, headers: [str]) -> str needs { Net } fails { Fault } {
+    w.begin(login)?
+    w.set(OPT_URL, s3_url(login.site, bucket, key, query))
+    if method != "GET" { w.set(OPT_CUSTOMREQUEST, method) }
+    if method == "PUT" { let _ = Net.easy_list(w.h, OPT_HTTPHEADER, "Content-Length: 0") }
+    for line in headers { let _ = Net.easy_list(w.h, OPT_HTTPHEADER, line) }
+    w.perform(login.site, TO_MEMORY, "", -1)?
+    w.s3_check()?
+    w.body()
+}
+
+priv fn Wire.s3_list(mut w: Wire, login: Login, path: str) -> Vec<Entry> needs { Net } fails { Fault } {
+    let (bucket, key) = split_bucket(path)
+    if bucket.len == 0 { return parse_buckets(w.s3(login, "GET", "", "", "", [])?, w.offset) }
+    let prefix = if key.len > 0 { "$key/" } else { "" }
+    let out: Vec<Entry> = []
+    let next = ""
+    while true {
+        // Signed query strings must be sorted and fully escaped.
+        let query = ""
+        if next.len > 0 {
+            query.push("continuation-token=")
+            std.enc.push_percent(mut query, next, .Component)
+            query.push("&")
+        }
+        query.push("delimiter=%2F&encoding-type=url&list-type=2&prefix=")
+        std.enc.push_percent(mut query, prefix, .Component)
+        let page = parse_objects(w.s3(login, "GET", bucket, "", query, [])?, prefix, w.offset)
+        for e in move page.entries { out.push(e) }
+        if page.next.len == 0 || page.next == next { break }
+        next = page.next
+    }
+    out
+}
+
+/// S3 cannot rename: copy, then delete the original only once every copy has succeeded.
+priv fn Wire.s3_rename(mut w: Wire, login: Login, from: str, to: str, dir: bool) needs { Net, std.sys.Clock } fails { Fault } {
+    let (_, source) = split_bucket(from)
+    let (_, target) = split_bucket(to)
+    if source.len == 0 || target.len == 0 { fail fault(.Denied, "Buckets cannot be renamed.") }
+    if dir && trim_slash(to).starts_with("${trim_slash(from)}/") { fail fault(.Denied, "A folder cannot be moved into itself.") }
+    w.s3_copy(login, from, to, dir)?
+    w.remove(login, from, dir)?
+}
+
+priv fn Wire.s3_copy(mut w: Wire, login: Login, from: str, to: str, dir: bool) needs { Net } fails { Fault } {
+    let (from_bucket, from_key) = split_bucket(from)
+    let (to_bucket, to_key) = split_bucket(to)
+    if dir {
+        for e in w.s3_list(login, from)? { w.s3_copy(login, child_path(from, e.name), child_path(to, e.name), e.dir)? }
+        let _ = w.s3(login, "PUT", to_bucket, "$to_key/", "", [])?
+        return
+    }
+    let _ = w.s3(login, "PUT", to_bucket, to_key, "", ["x-amz-copy-source: /$from_bucket/${encode_path(from_key)}"])?
+}

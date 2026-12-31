@@ -1,0 +1,209 @@
+/// Directory listings as the servers send them: RFC 3659 MLSD, `ls -l`, and IIS/DOS.
+namespace stow
+
+priv const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+priv const DAY: i64 = 86400
+
+/// Seconds since 1970 for a civil date, or zero when the fields are not a date.
+priv fn civil(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> i64 {
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 || year < 1970 || year > 9999 {
+        return 0
+    }
+    // Howard Hinnant's days_from_civil, with March as the first month.
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * shifted + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    (days * 86400 + hour * 3600 + minute * 60 + second).to_i64()
+}
+
+priv fn num(s: str) -> Option<u64> {
+    if s.len == 0 || s.len > 19 { return .None }
+    let v = std.text.parse_u64(s) catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn find_at(s: str, needle: str) -> Option<u64> {
+    let at = s.find(needle) catch { _ => return .None }
+    .Some(at)
+}
+
+priv fn num_at(s: str, from: u64, to: u64) -> u64 {
+    if to > s.len || !s.is_ascii() { return 0 }
+    num(s[from..to]) ?? 0
+}
+
+/// `YYYYMMDDHHMMSS[.sss]`
+pub fn parse_mlsd_time(s: str) -> i64 {
+    if s.len < 14 { return 0 }
+    civil(num_at(s, 0, 4), num_at(s, 4, 6), num_at(s, 6, 8), num_at(s, 8, 10), num_at(s, 10, 12), num_at(s, 12, 14))
+}
+
+/// `YYYY-MM-DDTHH:MM:SS…Z`
+pub fn parse_iso_time(s: str) -> i64 {
+    if s.len < 19 { return 0 }
+    civil(num_at(s, 0, 4), num_at(s, 5, 7), num_at(s, 8, 10), num_at(s, 11, 13), num_at(s, 14, 16), num_at(s, 17, 19))
+}
+
+/// `Wed, 30 Dec 2026 22:27:23 GMT`
+pub fn parse_http_time(s: str) -> i64 {
+    if s.len < 25 || !s.is_ascii() { return 0 }
+    civil(num_at(s, 12, 16), month_of(s[8..11]), num_at(s, 5, 7), num_at(s, 17, 19), num_at(s, 20, 22), num_at(s, 23, 25))
+}
+
+/// MLSD facts, `offset` seconds east of UTC.
+pub fn parse_mlsd(text: str, offset: i64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for line in text.lines() {
+        let cut = line.find(" ") catch { _ => continue }
+        let name = line[cut + 1..line.len].clone()
+        if !safe_name(name) { continue }
+        let e = Entry { name }
+        let skip = false
+        let facts = line[0..cut].clone()
+        for fact in facts.split(";") {
+            let eq = fact.find("=") catch { _ => continue }
+            let key = std.text.ascii_lower_str(fact[0..eq].clone())
+            let value = fact[eq + 1..fact.len].clone()
+            match key {
+                "type" => {
+                    let kind = std.text.ascii_lower_str(value)
+                    if kind == "cdir" || kind == "pdir" { skip = true }
+                    e.dir = kind == "dir"
+                    e.link = kind.starts_with("os.unix=s")
+                }
+                "size" => { e.size = num(value) ?? 0 }
+                "modify" => {
+                    let t = parse_mlsd_time(value)
+                    e.modified = if t == 0 { 0 } else { t + offset }
+                }
+                _ => {}
+            }
+        }
+        if e.dir { e.size = 0 }
+        if !skip { out.push(move e) }
+    }
+    out
+}
+
+/// `ls -l` or DOS lines. `now` is wall-clock seconds, for the year `ls` leaves out.
+pub fn parse_list(text: str, now: i64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for line in text.lines() {
+        let found = parse_unix(line, now)
+        if found is .None { found = parse_dos(line) }
+        match move found {
+            .Some(e) => { if safe_name(e.name) { out.push(move e) } }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The byte ranges of the first `limit` space-separated fields.
+priv fn fields(line: str, limit: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let bytes: [u8] = line
+    let i = 0u64
+    while i < bytes.len && out.len() < limit {
+        while i < bytes.len && bytes[i] == 32 { i += 1 }
+        let from = i
+        while i < bytes.len && bytes[i] != 32 { i += 1 }
+        if i > from { out.push((from, i)) }
+    }
+    out
+}
+
+priv fn month_of(s: str) -> u64 {
+    if s.len != 3 { return 0 }
+    let at = MONTHS.find(std.text.ascii_lower_str(s)) catch { _ => return 0 }
+    if at % 3 == 0 { at / 3 + 1 } else { 0 }
+}
+
+priv fn parse_unix(line: str, now: i64) -> Option<Entry> {
+    let bytes: [u8] = line
+    if bytes.len < 20 || !line.is_char_boundary(10) { return .None }
+    let kind = bytes[0]
+    if kind != 45 && kind != 100 && kind != 108 && kind != 98 && kind != 99 && kind != 112 && kind != 115 { return .None }
+    let f = fields(line, 10)
+    // Some servers leave out the group, so anchor on the month rather than on a column.
+    let m = 0u64
+    for i in 3..f.len() {
+        let (a, b) = f[i]
+        let (pa, pb) = f[i - 1]
+        if month_of(line[a..b]) > 0 && num(line[pa..pb]) is .Some(_) {
+            m = i
+            break
+        }
+    }
+    if m == 0 || m + 3 >= f.len() + 1 || m + 2 >= f.len() { return .None }
+    let (sa, sb) = f[m - 1]
+    let (ma, mb) = f[m]
+    let (da, db) = f[m + 1]
+    let (ta, tb) = f[m + 2]
+    if tb + 1 >= bytes.len { return .None }
+    // Exactly one space separates the date from the name; any further one belongs to the name.
+    let name = line[tb + 1..line.len].clone()
+    if kind == 108 {
+        let arrow = name.find(" -> ") ?? name.len
+        name = name[0..arrow].clone()
+    }
+    let e = Entry {
+        name
+        dir: kind == 100
+        link: kind == 108
+        size: if kind == 45 { num(line[sa..sb]) ?? 0 } else { 0 }
+    }
+    let month = month_of(line[ma..mb])
+    let day = num(line[da..db]) ?? 0
+    let when = line[ta..tb]
+    match find_at(when, ":") {
+        .Some(c) => {
+            let hour = num(when[0..c]) ?? 99
+            let minute = num(when[c + 1..when.len]) ?? 99
+            let year = year_of(now)
+            e.modified = civil(year, month, day, hour, minute, 0)
+            // `ls` drops the year for the last six months, which may have begun last year.
+            if e.modified > now + DAY { e.modified = civil(year - 1, month, day, hour, minute, 0) }
+        }
+        .None => { e.modified = civil(num(when) ?? 0, month, day, 0, 0, 0) }
+    }
+    .Some(e)
+}
+
+priv fn year_of(now: i64) -> u64 {
+    let year = 1970u64
+    while year < 9998 && civil(year + 1, 1, 1, 0, 0, 0) <= now { year += 1 }
+    year
+}
+
+/// `07-15-26  03:04PM       <DIR>          name`
+priv fn parse_dos(line: str) -> Option<Entry> {
+    let bytes: [u8] = line
+    if bytes.len < 24 || !std.text.is_ascii_digit(bytes[0]) || bytes[2] != 45 { return .None }
+    let f = fields(line, 4)
+    if f.len() < 4 { return .None }
+    let (da, db) = f[0]
+    let (ta, tb) = f[1]
+    let (sa, sb) = f[2]
+    let (na, _) = f[3]
+    let date = line[da..db].clone()
+    let d = [num(p) ?? 0 for p in date.split("-")]
+    if d.len() != 3 { return .None }
+    let year = if d[2] < 70 { d[2] + 2000 } else if d[2] < 100 { d[2] + 1900 } else { d[2] }
+    let clock = line[ta..tb]
+    let hour = num_at(clock, 0, 2)
+    let minute = num_at(clock, 3, 5)
+    if clock.ends_with("PM") && hour < 12 { hour += 12 }
+    if clock.ends_with("AM") && hour == 12 { hour = 0 }
+    let size = line[sa..sb]
+    .Some(Entry {
+        name: line[na..line.len].clone()
+        dir: size == "<DIR>"
+        size: num(size) ?? 0
+        modified: civil(year, d[0], d[1], hour, minute, 0)
+    })
+}

@@ -1,0 +1,1135 @@
+/// How the window answers input and worker replies.
+namespace stow
+
+/// Pointer travel, in points, that turns a press into a drag.
+priv const DRAG_SLOP: f32 = 5.0
+
+// Work for the background
+
+priv fn Model.ask(mut m: Model, tab: u64, side: Side, move op: Op, move errand: Errand) -> u64 {
+    let ix = m.tab_index(tab) ?? { return 0 }
+    m.send_job(m.tabs[ix].login.clone(), tab, side, op, errand)
+}
+
+/// Queues work that no tab has to be open for; `tab` is then zero.
+pub fn Model.send_job(mut m: Model, login: Login, tab: u64, side: Side, move op: Op, move errand: Errand) -> u64 {
+    let id = m.fresh_id()
+    m.effects.push(.Send { job: Job { id, side, login: login.clone(), op } })
+    m.pending.push(Pending { id, tab, errand })
+    id
+}
+
+priv fn Model.tab_index(m: Model, id: u64) -> Option<u64> { m.tabs.find_index { t => t.id == id } }
+
+/// Lists `path` in one pane of tab `ix`. `push` records the current folder for Back.
+priv fn Model.go(mut m: Model, ix: u64, side: Side, path: str, push: bool) {
+    if ix >= m.tabs.len() { return }
+    let tab = m.tabs[ix].id
+    let id = m.ask(tab, side, .List { path: trim_slash(path) }, .Navigate { side, push })
+    m.tabs[ix].panes[side.ix()].waiting = id
+}
+
+priv fn Model.refresh(mut m: Model, ix: u64, side: Side) {
+    if ix >= m.tabs.len() { return }
+    if side == .Remote && m.tabs[ix].phase != .Ready { return }
+    let path = m.tabs[ix].panes[side.ix()].path.clone()
+    m.go(ix, side, path, false)
+}
+
+pub fn Model.say(mut m: Model, title: str, detail: str, color: poraui.core.Color, mut cmds: ui.Cmds<Msg>) {
+    let key = "toast-${m.fresh_id()}"
+    let hold: std.time.Duration = if color == .Danger { std.time.seconds(9) } else { std.time.seconds(4) }
+    cmds.after(hold, .Toast { key: key.clone() })
+    m.toasts.push(poraui.Toast { key, title: title.clone(), detail: detail.clone(), color })
+}
+
+/// Opens a tab and starts connecting it.
+pub fn Model.open(mut m: Model, move login: Login) {
+    let id = m.fresh_id()
+    // A new tab starts in the local folder the person was last looking at.
+    let local = if m.tab() is .Some(t) { t.panes[0].path.clone() } else { "" }
+    m.tabs.push(Tab { id, login, panes: [Pane {}, Pane {}] })
+    m.active = m.tabs.len() - 1
+    if local.len > 0 {
+        m.go(m.active, .Local, local, false)
+    } else {
+        let job = m.ask(id, .Local, .Connect, .Navigate { side: .Local, push: false })
+        m.tabs[m.active].panes[0].waiting = job
+    }
+    m.connect(m.active)
+}
+
+priv fn Model.connect(mut m: Model, ix: u64) {
+    let id = m.tabs[ix].id
+    m.tabs[ix].phase = .Connecting
+    m.tabs[ix].panes[1].fault = .None
+    let job = m.ask(id, .Remote, .Connect, .Navigate { side: .Remote, push: false })
+    m.tabs[ix].panes[1].waiting = job
+}
+
+// Transfers
+
+priv fn Model.check(mut m: Model, move batch: Batch) {
+    if batch.cargo.len() == 0 { return }
+    let names = [c.name.clone() for c in batch.cargo]
+    let dir = batch.dir.clone()
+    let to = batch.to
+    let tab = batch.tab
+    let _ = m.ask(tab, to, .Check { dir, names }, .Check { batch })
+}
+
+/// Queues every item of a batch, or for a drop within one side, moves it.
+priv fn Model.enqueue(mut m: Model, batch: Batch, names: Vec<str>, all: Vec<str>, choice: Choice) {
+    let ix = m.tab_index(batch.tab) ?? { return }
+    let taken: Set<str> = Set.new()
+    for n in all { taken.insert(std.text.ascii_lower_str(n)) }
+    for c in batch.cargo {
+        let name = c.name.clone()
+        if names.contains(c.name) {
+            match choice {
+                .Skip => continue
+                .Replace => {}
+                .KeepBoth => name = free_name(c.name, c.dir) { n => taken.contains(std.text.ascii_lower_str(n)) }
+            }
+        }
+        taken.insert(std.text.ascii_lower_str(name))
+        let target = child_path(batch.dir, name)
+        let id = m.fresh_id()
+        let login = m.tabs[ix].login.clone()
+        m.transfers.push(Transfer {
+            id, name, login
+            bytes: c.size
+            work: Move { to: batch.to, source: c.source.clone(), target, dir: c.dir, size: c.size }
+        })
+        m.queue_open = true
+    }
+    m.schedule()
+}
+
+/// Hands queued transfers to free slots.
+pub fn Model.schedule(mut m: Model) {
+    for s in 0..m.slots.len() {
+        if m.slots[s] != 0 { continue }
+        let i = m.transfers.find_index { t => t.stage == .Queued } ?? { return }
+        let id = m.fresh_id()
+        m.transfers[i].stage = .Running
+        m.transfers[i].slot = s
+        m.transfers[i].moved = 0
+        m.transfers[i].rate = 0.0
+        m.transfers[i].sampled_ns = 0
+        m.slots[s] = m.transfers[i].id
+        m.effects.push(.Arm { slot: s })
+        m.effects.push(.Send { job: Job {
+            id, side: .Remote, login: m.transfers[i].login.clone()
+            op: .Transfer { slot: s.to_i32(), work: m.transfers[i].work.clone() }
+        } })
+        m.pending.push(Pending { id, tab: 0, errand: .Carry { transfer: m.transfers[i].id } })
+    }
+}
+
+/// Takes the byte counters the workers keep, once per tick.
+pub fn Model.sample(mut m: Model, now_ns: u64, moved: [u64]) {
+    for i in 0..m.transfers.len() {
+        if m.transfers[i].stage != .Running { continue }
+        let at = moved[m.transfers[i].slot]
+        let last = m.transfers[i].sampled_ns
+        if last != 0 && now_ns > last && at >= m.transfers[i].moved {
+            let now = (at - m.transfers[i].moved).to_f64() * 1000000000.0 / (now_ns - last).to_f64()
+            let old = m.transfers[i].rate
+            // The first moments only fill buffers, so start from the average.
+            let since = now_ns - m.transfers[i].since_ns
+            m.transfers[i].rate = if since < 2000000000 { at.to_f64() * 1000000000.0 / since.to_f64() } else { old * 0.9 + now * 0.1 }
+        } else if last == 0 { m.transfers[i].since_ns = now_ns }
+        m.transfers[i].sampled_ns = now_ns
+        m.transfers[i].moved = at
+    }
+}
+
+/// Reloads every pane that shows `dir` on the side a transfer wrote to.
+priv fn Model.touched(mut m: Model, to: Side, site: Site, dir: str) {
+    for i in 0..m.tabs.len() {
+        let same = to == .Local || m.tabs[i].login.site == site
+        if same && m.tabs[i].panes[to.ix()].path == dir && m.tabs[i].panes[to.ix()].waiting == 0 { m.refresh(i, to) }
+    }
+}
+
+// Replies
+
+pub fn Model.receive(mut m: Model, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
+    let at = m.pending.find_index { p => p.id == reply.id } ?? { return }
+    if reply.outcome is .Sized { files, bytes } {
+        if m.pending[at].errand is .Carry { transfer } {
+            for i in 0..m.transfers.len() {
+                if m.transfers[i].id == transfer {
+                    m.transfers[i].files = files
+                    m.transfers[i].bytes = bytes
+                }
+            }
+        }
+        return
+    }
+    let p = m.pending.remove(at) ?? { return }
+    match move p.errand {
+        .Carry { transfer } => m.carried(transfer, move reply.outcome, mut cmds)
+        .Look { edit } => m.looked(edit, move reply.outcome, mut cmds)
+        .Launch => { if move reply.outcome is .Failed { fault } { m.say("The editor did not open", fault.message, .Danger, mut cmds) } }
+        .Navigate { side, push } => m.arrived(p.tab, p.id, side, push, move reply.outcome)
+        .Check { batch } => match move reply.outcome {
+            .Clashes { names, all } => {
+                if batch.from == batch.to { m.relocate(batch, names, mut cmds) }
+                else if names.len() == 0 { m.enqueue(batch, names, all, .Replace) }
+                else {
+                    m.clashes.push(Clash { batch, names, all })
+                    m.next_dialog()
+                }
+            }
+            .Failed { fault } => m.say("Nothing was transferred", fault.message, .Danger, mut cmds)
+            _ => {}
+        }
+        .Change { side, select, said } => {
+            let ix = m.tab_index(p.tab) ?? { return }
+            match move reply.outcome {
+                .Failed { fault } => m.say("That did not work", fault.message, .Danger, mut cmds)
+                _ => {
+                    if select.len > 0 { m.tabs[ix].panes[side.ix()].reveal = select.clone() }
+                    if said.len > 0 { m.say(said, "", .Success, mut cmds) }
+                }
+            }
+            // A failed delete may still have removed something, so always look again.
+            m.refresh(ix, side)
+        }
+    }
+}
+
+priv fn Model.arrived(mut m: Model, tab: u64, id: u64, side: Side, push: bool, move outcome: Outcome) {
+    let ix = m.tab_index(tab) ?? { return }
+    // Only the latest request counts: an earlier, slower listing must not replace it.
+    if m.tabs[ix].panes[side.ix()].waiting != id { return }
+    match move outcome {
+        .Listed { path, entries } => {
+            let old = m.tabs[ix].panes[side.ix()].path.clone()
+            if push && old != path { m.tabs[ix].panes[side.ix()].back.push(old) }
+            m.tabs[ix].panes[side.ix()].take(path, move entries)
+            if side == .Remote { m.tabs[ix].phase = .Ready }
+            let max = std.f32.max(0.0, m.tabs[ix].panes[side.ix()].rows.len().to_f32() * ROW_H - m.rows_height())
+            if m.tabs[ix].panes[side.ix()].offset > max { m.tabs[ix].panes[side.ix()].offset = max }
+        }
+        .Failed { fault } => {
+            m.tabs[ix].panes[side.ix()].waiting = 0
+            if side == .Remote && m.tabs[ix].phase == .Connecting { m.tabs[ix].phase = .Broken }
+            m.tabs[ix].panes[side.ix()].fault = .Some(fault)
+        }
+        _ => {}
+    }
+}
+
+priv fn Model.carried(mut m: Model, transfer: u64, move outcome: Outcome, mut cmds: ui.Cmds<Msg>) {
+    let i = m.transfers.find_index { t => t.id == transfer } ?? { return }
+    m.slots[m.transfers[i].slot] = 0
+    match move outcome {
+        .Finished { files, bytes, skipped } => {
+            m.transfers[i].stage = .Done
+            m.transfers[i].files = files
+            m.transfers[i].bytes = bytes
+            m.transfers[i].moved = bytes
+            m.transfers[i].skipped = skipped
+        }
+        .Failed { fault } => {
+            m.transfers[i].stage = if fault.kind == .Cancelled { .Cancelled } else { .Failed }
+            m.transfers[i].note = fault.message.clone()
+            if fault.kind != .Cancelled { m.say("${m.transfers[i].name} was not transferred", fault.message, .Danger, mut cmds) }
+        }
+        _ => {}
+    }
+    let site = m.transfers[i].login.site.clone()
+    let to = m.transfers[i].work.to
+    m.touched(to, site, parent_path(m.transfers[i].work.target))
+    m.schedule()
+    if m.transfers[i].edit != 0 { return m.edit_carried(m.transfers[i].edit, to, m.transfers[i].stage, mut cmds) }
+    // The open queue already shows this.
+    if m.busy() == 0 && !m.queue_open && m.transfers[i].stage == .Done {
+        let done = 0u64
+        for t in m.transfers { if t.stage == .Done { done += 1 } }
+        m.say("Transfers finished", if done == 1 { m.transfers[i].name.clone() } else { "$done items" }, .Success, mut cmds)
+    }
+}
+
+/// Moves items into a folder on the same side.
+priv fn Model.relocate(mut m: Model, batch: Batch, names: Vec<str>, mut cmds: ui.Cmds<Msg>) {
+    if names.len() > 0 {
+        m.say("Nothing was moved", "${names[0]} already exists in ${leaf_name(batch.dir)}.", .Danger, mut cmds)
+        return
+    }
+    for c in batch.cargo {
+        let _ = m.ask(batch.tab, batch.to, .Rename { from: c.source.clone(), to: child_path(batch.dir, c.name), dir: c.dir },
+            .Change { side: batch.to, select: "", said: "" })
+    }
+}
+
+// Dialogs
+
+priv fn dialog_open(m: Model) -> bool { !(m.dialog is .None) }
+
+priv fn first_field(m: Model) -> ui.Id {
+    let root = ui.key("root")
+    match m.dialog {
+        .Connect { .. } => root.child("connect").child("place").child("panel").child("server").child("host").child("input").child("edit")
+        .Name { .. } => root.child("naming").child("place").child("panel").child("name").child("edit")
+        _ => ui.Id.none()
+    }
+}
+
+pub fn Model.show(mut m: Model, move dialog: Dialog, mut cmds: ui.Cmds<Msg>) {
+    m.menu = .None
+    m.drag = .None
+    m.dialog = dialog
+    let first = first_field(m)
+    m.layer.show(ui.Id.none(), first, mut cmds)
+}
+
+pub fn Model.hide(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    m.dialog = .None
+    m.layer.dismiss_quiet(mut cmds)
+    m.next_dialog()
+}
+
+pub fn Model.next_dialog(mut m: Model) {
+    if dialog_open(m) { return }
+    if m.clashes.len() > 0 { m.dialog = .Clash { clash: m.clashes.remove(0) ?? { return } } }
+    else if m.next_question() is .Some(edit) { m.dialog = .Upload { edit } }
+    else { return }
+    m.drag = .None
+    m.menu = .None
+    m.layer.open = true
+}
+
+pub fn Form.of(site: Site, secret: str) -> Form {
+    let f = Form { id: site.id, site: site.clone(), port: if site.port == 0 { "" } else { "${site.port}" } }
+    f.secret.set(secret)
+    f
+}
+
+/// Understands an address pasted into the server box, such as `sftp://me@host:2222/srv`.
+pub fn Form.paste_address(mut f: Form, text: str) -> bool {
+    let cut = text.find("://") catch { _ => return false }
+    let scheme = std.text.ascii_lower_str(text[0..cut].clone())
+    let protocol = match scheme {
+        "sftp" => Protocol.Sftp
+        "ssh" => Protocol.Sftp
+        "ftp" => Protocol.Ftp
+        "ftpes" => Protocol.Ftps
+        "ftps" => if text.ends_with(":21") || text.contains(":21/") { Protocol.Ftps } else { Protocol.FtpsImplicit }
+        "s3" => Protocol.S3
+        "davs" => Protocol.Dav
+        "https" => Protocol.Dav
+        "dav" => Protocol.DavPlain
+        "http" => Protocol.DavPlain
+        _ => return false
+    }
+    let rest = text[cut + 3..text.len].clone()
+    let slash = rest.find("/") ?? rest.len
+    let authority = rest[0..slash].clone()
+    let path = rest[slash..rest.len].clone()
+    f.site.protocol = protocol
+    if protocol == .S3 {
+        f.site.bucket = authority
+        f.site.host = ""
+        return true
+    }
+    let at = authority.rfind("@") catch { _ => authority.len }
+    let host = authority.clone()
+    if at < authority.len {
+        let who = authority[0..at].clone()
+        host = authority[at + 1..authority.len].clone()
+        let colon = who.find(":") ?? who.len
+        f.site.user = plain(who[0..colon].clone())
+        if colon < who.len { f.secret.set(plain(who[colon + 1..who.len].clone())) }
+    }
+    if !host.starts_with("[") {
+        let colon = host.rfind(":") ?? host.len
+        if colon < host.len {
+            f.port = host[colon + 1..host.len].clone()
+            host = host[0..colon].clone()
+        }
+    }
+    f.site.host = host.clone()
+    if path.len > 1 { f.site.path = plain(path) }
+    true
+}
+
+priv fn plain(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+/// Checks the form and returns what to connect to.
+pub fn Form.finish(mut f: Form) -> Option<Login> {
+    f.split_address()
+    let s = f.site.clone()
+    s.name = s.name.trim().clone()
+    s.host = s.host.trim().clone()
+    s.user = s.user.trim().clone()
+    s.path = s.path.trim().clone()
+    s.key_file = s.key_file.trim().clone()
+    s.bucket = s.bucket.trim().clone()
+    s.aws_region = s.aws_region.trim().clone()
+    s.aws_profile = s.aws_profile.trim().clone()
+    f.error = ""
+    if s.protocol == .S3 {
+        if s.aws_region.len == 0 { s.aws_region = "us-east-1" }
+        if s.user.len > 0 && f.secret.text.len == 0 { f.error = "Enter the secret access key." }
+        if s.user.len == 0 && s.bucket.len == 0 { f.error = "Enter an access key, or the name of a public bucket." }
+        s.key_file = ""
+    } else {
+        if s.host.len == 0 { f.error = "Enter the server's name or address." }
+        if s.host.contains("/") || s.host.contains(" ") { f.error = "The server name cannot contain spaces or slashes." }
+        if s.protocol == .Sftp && s.user.len == 0 && f.error.len == 0 { f.error = "Enter a user name." }
+        if s.protocol != .Sftp {
+            s.key_file = ""
+            s.ssm = false
+        }
+        if s.ssm && f.error.len == 0 {
+            if !is_instance(s.host) { f.error = "Enter an instance ID, such as i-0123456789abcdef0." }
+            else if s.host.starts_with("mi-") && s.key_file.len == 0 { f.error = "Choose a private key: temporary keys only work for EC2 instances." }
+        }
+        s.bucket = ""
+    }
+    s.port = 0
+    if f.port.trim().len > 0 {
+        let port = std.text.parse_u64(f.port.trim()) ?? 0
+        if port == 0 || port > 65535 { f.error = "The port must be a number from 1 to 65535." }
+        s.port = if port == s.protocol.default_port() { 0 } else { port }
+    }
+    if f.error.len > 0 { return .None }
+    // The form does not ask for a password that a temporary key makes needless.
+    let secret = if s.borrows_key() { "" } else { f.secret.text.clone() }
+    .Some(Login { site: s, secret })
+}
+
+priv fn Model.submit(mut m: Model, save: bool, mut cmds: ui.Cmds<Msg>) {
+    let got: Option<Login> = .None
+    let id = 0u64
+    if m.dialog is .Connect { form } {
+        let f = form.clone()
+        got = f.finish()
+        id = f.id
+        m.dialog = .Connect { form: f }
+    }
+    let login = got ?? { return }
+    if id == 0 { id = m.fresh_id() }
+    login.site.id = id
+    if save {
+        let at = m.sites.find_index { s => s.id == id } ?? m.sites.len()
+        if at < m.sites.len() { m.sites[at] = login.site.clone() } else { m.sites.push(login.site.clone()) }
+        m.effects.push(.Keep { site: id, secret: login.secret.clone() })
+        m.effects.push(.Save)
+    }
+    m.hide(mut cmds)
+    // Editing the site of a tab that could not connect repairs that tab.
+    if m.tab() is .Some(t) {
+        if t.login.site.id == id && t.phase == .Broken {
+            m.tabs[m.active].login = login
+            m.connect(m.active)
+            return
+        }
+    }
+    m.open(login)
+}
+
+/// Called by the main loop once the Keychain has answered.
+pub fn Model.unlocked(mut m: Model, id: u64, secret: str, edit: bool, mut cmds: ui.Cmds<Msg>) {
+    let i = m.sites.find_index { s => s.id == id } ?? { return }
+    let site = m.sites[i].clone()
+    if edit { m.show(.Connect { form: Form.of(site, secret) }, mut cmds) } else { m.open(Login { site, secret: secret.clone() }) }
+}
+
+// Panes
+
+priv fn Model.pick(mut m: Model, side: Side, row: u64, mods: ui.Mods) {
+    let ix = m.active
+    let s = side.ix()
+    if row >= m.tabs[ix].panes[s].rows.len() { return }
+    let name = m.tabs[ix].panes[s].entries[m.tabs[ix].panes[s].rows[row]].name.clone()
+    if mods.shift {
+        let a = m.tabs[ix].panes[s].anchor
+        m.tabs[ix].panes[s].picked.clear()
+        for i in std.num.min(a, row)..std.num.max(a, row) + 1 {
+            if i < m.tabs[ix].panes[s].rows.len() {
+                let n = m.tabs[ix].panes[s].entries[m.tabs[ix].panes[s].rows[i]].name.clone()
+                m.tabs[ix].panes[s].picked.insert(n)
+            }
+        }
+    } else if mods.cmd {
+        if !m.tabs[ix].panes[s].picked.remove(name) { m.tabs[ix].panes[s].picked.insert(name) }
+        m.tabs[ix].panes[s].anchor = row
+    } else {
+        m.tabs[ix].panes[s].picked.clear()
+        m.tabs[ix].panes[s].picked.insert(name)
+        m.tabs[ix].panes[s].anchor = row
+    }
+    m.tabs[ix].panes[s].cursor = row
+}
+
+/// Scrolls just far enough to show the cursor.
+priv fn Model.follow(mut m: Model, side: Side) {
+    let view_h = m.rows_height()
+    let s = side.ix()
+    let top = m.tabs[m.active].panes[s].cursor.to_f32() * ROW_H
+    let offset = m.tabs[m.active].panes[s].offset
+    if top < offset { offset = top }
+    if top + ROW_H > offset + view_h { offset = top + ROW_H - view_h }
+    m.tabs[m.active].panes[s].offset = std.f32.clamp(offset, 0.0, m.max_offset(side))
+}
+
+/// Opens a folder, or sends a file to the other side.
+priv fn Model.activate(mut m: Model, side: Side, row: u64, mut cmds: ui.Cmds<Msg>) {
+    let found: Option<Cargo> = .None
+    let enter = false
+    if m.tab() is .Some(t) {
+        let pane = t.panes[side.ix()]
+        if pane.row(row) is .Some(e) {
+            // A server lists a link without saying what it points to, so try it as a folder.
+            enter = e.dir || (e.link && side == .Remote)
+            found = .Some(Cargo { source: child_path(pane.path, e.name), name: e.name.clone(), dir: e.dir, size: e.size })
+        }
+    }
+    let c = found ?? { return }
+    if enter { m.go(m.active, side, c.source, true) } else { m.send_across(side, [c], mut cmds) }
+}
+
+priv fn Model.send_across(mut m: Model, side: Side, move cargo: Vec<Cargo>, mut cmds: ui.Cmds<Msg>) {
+    let to = side.other()
+    let ready = false
+    let dir = ""
+    let tab = 0u64
+    if m.tab() is .Some(t) {
+        ready = t.phase == .Ready
+        dir = t.panes[to.ix()].path.clone()
+        tab = t.id
+    }
+    if !ready {
+        m.say("Not connected", "Connect to the server before transferring files.", .Warning, mut cmds)
+        return
+    }
+    if to == .Remote && dir == "/" && m.tabs[m.active].login.site.protocol == .S3 {
+        m.say("Open a bucket first", "Files on S3 live inside a bucket.", .Warning, mut cmds)
+        return
+    }
+    m.check(Batch { tab, from: side, to, dir, cargo })
+}
+
+/// Lands the drag that is in progress.
+priv fn Model.land(mut m: Model, move cargo: Vec<Cargo>, from: Option<Side>, aim: Aim, mut cmds: ui.Cmds<Msg>) {
+    let dir = ""
+    let tab = 0u64
+    if m.tab() is .Some(t) {
+        let pane = t.panes[aim.side.ix()]
+        tab = t.id
+        dir = pane.path.clone()
+        if aim.folder is .Some(i) {
+            if pane.row(i) is .Some(e) { dir = child_path(pane.path, e.name) }
+        }
+    }
+    if from == .None && aim.side == .Local {
+        for c in cargo { if c.dir { return m.go(m.active, .Local, c.source, true) } }
+        m.say("Drop files on the server side", "The left pane already shows files on this Mac.", .Warning, mut cmds)
+        return
+    }
+    let source = from ?? Side.Local
+    if source != aim.side && aim.side == .Remote && dir == "/" && m.tabs[m.active].login.site.protocol == .S3 {
+        m.say("Open a bucket first", "Files on S3 live inside a bucket.", .Warning, mut cmds)
+        return
+    }
+    m.check(Batch { tab, from: source, to: aim.side, dir, cargo })
+}
+
+/// Files dropped from Finder, already looked up on disk by the main loop.
+pub fn Model.finder_drop(mut m: Model, x: f32, y: f32, move cargo: Vec<Cargo>, mut cmds: ui.Cmds<Msg>) {
+    if dialog_open(m) {
+        m.finder = .None
+        return
+    }
+    m.finder = .Some((x, y))
+    let aim = m.aim()
+    m.finder = .None
+    if aim is .Some(a) {
+        if a.ok { m.land(move cargo, .None, a, mut cmds) }
+    } else if m.tabs.len() == 0 {
+        m.say("Connect to a server first", "Then drop files on the folder they should go to.", .Warning, mut cmds)
+    }
+}
+
+pub fn Model.actions(m: Model) -> Vec<Action> {
+    if m.tabs.len() == 0 { return [.Connect, .ChooseEditor, .Theme] }
+    [.Connect, .Transfer, .Open, .Edit, .Rename, .Delete, .NewFolder, .Refresh, .Up, .Back, .Find, .CopyPath, .Reveal, .SelectAll, .Hidden, .Reconnect, .CloseTab, .Queue, .ClearFinished, .ChooseEditor, .Theme]
+}
+
+pub fn Action.label(a: Action, side: Side) -> str {
+    match a {
+        .Open => "Open"
+        .Transfer => if side == .Local { "Upload" } else { "Download" }
+        .Rename => "Rename…"
+        .Delete => if side == .Local { "Move to Trash…" } else { "Delete…" }
+        .NewFolder => "New folder…"
+        .CopyPath => "Copy path"
+        .Reveal => "Show in Finder"
+        .Refresh => "Refresh"
+        .SelectAll => "Select all"
+        .Hidden => "Show or hide hidden files"
+        .Up => "Go to parent folder"
+        .Back => "Back"
+        .Connect => "New connection…"
+        .CloseTab => "Close tab"
+        .Reconnect => "Reconnect"
+        .Theme => "Switch light and dark"
+        .Queue => "Show or hide transfers"
+        .Palette => "Commands"
+        .Find => "Filter files"
+        .ClearFinished => "Clear finished transfers"
+        .Edit => "Edit"
+        .ChooseEditor => "Choose editor…"
+    }
+}
+
+pub fn Action.shortcut(a: Action) -> str {
+    match a {
+        .Open => "↩"
+        .Transfer => "⌘↩"
+        .Rename => "F2"
+        .Delete => "⌘⌫"
+        .NewFolder => "⇧⌘N"
+        .CopyPath => "⇧⌘C"
+        .Refresh => "⌘R"
+        .SelectAll => "⌘A"
+        .Hidden => "⇧⌘."
+        .Up => "⌘↑"
+        .Back => "⌘["
+        .Connect => "⌘T"
+        .CloseTab => "⌘W"
+        .Queue => "⌘J"
+        .Palette => "⌘K"
+        .Find => "⌘F"
+        .Edit => "⌘E"
+        _ => ""
+    }
+}
+
+pub fn Action.icon(a: Action, side: Side) -> poraui.theme.IconName {
+    match a {
+        .Open => .FolderOpen
+        .Transfer => if side == .Local { .Upload } else { .Download }
+        .Rename => .Pencil
+        .Delete => .Trash2
+        .NewFolder => .FolderPlus
+        .CopyPath => .Copy
+        .Reveal => .ExternalLink
+        .Refresh => .RefreshCw
+        .SelectAll => .CheckCheck
+        .Hidden => .Eye
+        .Up => .ArrowUp
+        .Back => .ArrowLeft
+        .Connect => .Plus
+        .CloseTab => .X
+        .Reconnect => .Power
+        .Theme => .SunMoon
+        .Queue => .ArrowUpDown
+        .Palette => .Command
+        .Find => .Search
+        .ClearFinished => .CheckCheck
+        .Edit => .SquarePen
+        .ChooseEditor => .CodeXml
+    }
+}
+
+priv fn Model.act(mut m: Model, action: Action, mut cmds: ui.Cmds<Msg>) {
+    m.menu = .None
+    match action {
+        .Connect => return m.show(.Connect { form: Form {} }, mut cmds)
+        .Theme => {
+            m.theme = poraui.theme.Theme.skin(if m.theme.is_dark() { .Light } else { .Dark }, m.theme.preset)
+            m.effects.push(.Save)
+            return
+        }
+        .Queue => {
+            m.queue_open = !m.queue_open
+            return
+        }
+        .ClearFinished => {
+            m.transfers.retain { t => t.stage == .Running || t.stage == .Queued }
+            return
+        }
+        .Palette => return m.open_palette(mut cmds)
+        .ChooseEditor => {
+            m.effects.push(.ChooseEditor)
+            return
+        }
+        _ => {}
+    }
+    let ix = m.active
+    if ix >= m.tabs.len() { return }
+    let side = m.tabs[ix].focus
+    let s = side.ix()
+    let path = m.tabs[ix].panes[s].path.clone()
+    let usable = side == .Local || m.tabs[ix].phase == .Ready
+    match action {
+        .CloseTab => m.close_tab(ix)
+        .Reconnect => m.connect(ix)
+        .Refresh => { if usable { m.refresh(ix, side) } else { m.connect(ix) } }
+        .Up => { if usable && path != "/" {
+            m.tabs[ix].panes[s].reveal = leaf_name(path)
+            m.go(ix, side, parent_path(path), true)
+        } }
+        .Back => {
+            if usable && m.tabs[ix].panes[s].back.len() > 0 {
+                let to = m.tabs[ix].panes[s].back.pop() ?? path
+                m.go(ix, side, to, false)
+            }
+        }
+        .SelectAll => {
+            let names = [m.tabs[ix].panes[s].entries[r].name.clone() for r in m.tabs[ix].panes[s].rows]
+            for n in names { m.tabs[ix].panes[s].picked.insert(n.clone()) }
+        }
+        .Hidden => {
+            m.tabs[ix].panes[s].hidden = !m.tabs[ix].panes[s].hidden
+            m.tabs[ix].panes[s].arrange()
+        }
+        .Find => cmds.focus(ui.key("root").child("main").child("work").child("panes").child(if side == .Local { "local" } else { "remote" }).child("head").child("tools").child("filter").child("edit"))
+        .CopyPath => {
+            let items = m.tabs[ix].panes[s].selection()
+            let text = if items.len() == 0 { path } else { std.text.join([child_path(path, i.name) for i in items], "\n") }
+            m.effects.push(.Copy { text })
+            m.say("Path copied", "", .Success, mut cmds)
+        }
+        .Reveal => {
+            if side == .Local {
+                let items = m.tabs[ix].panes[s].selection()
+                m.effects.push(.Reveal { path: if items.len() > 0 { child_path(path, items[0].name) } else { path } })
+            }
+        }
+        .NewFolder => { if usable { m.show(.Name { naming: Naming { side } }, mut cmds) } }
+        .Open => {
+            let items = m.tabs[ix].panes[s].selection()
+            if items.len() > 0 {
+                for r in 0..m.tabs[ix].panes[s].rows.len() {
+                    if m.tabs[ix].panes[s].entries[m.tabs[ix].panes[s].rows[r]].name == items[0].name { return m.activate(side, r, mut cmds) }
+                }
+            }
+        }
+        .Transfer => {
+            let cargo = m.tabs[ix].panes[s].cargo()
+            if cargo.len() > 0 { m.send_across(side, move cargo, mut cmds) }
+        }
+        .Edit => { if usable { m.edit_selection(mut cmds) } }
+        .Rename => {
+            let items = m.tabs[ix].panes[s].selection()
+            if items.len() == 1 && usable {
+                m.show(.Name { naming: Naming { side, from: items[0].name.clone(), dir: items[0].dir, value: items[0].name.clone() } }, mut cmds)
+            }
+        }
+        .Delete => {
+            let items = m.tabs[ix].panes[s].selection()
+            if items.len() > 0 && usable { m.show(.Delete { side, items }, mut cmds) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Model.act_on(mut m: Model, side: Side, action: Action, mut cmds: ui.Cmds<Msg>) {
+    if m.active >= m.tabs.len() { return }
+    m.tabs[m.active].focus = side
+    m.act(action, mut cmds)
+}
+
+priv fn Model.close_tab(mut m: Model, ix: u64) {
+    if ix >= m.tabs.len() { return }
+    let _ = m.tabs.remove(ix) ?? { return }
+    if m.active > ix || (m.active == ix && m.active > 0 && m.active >= m.tabs.len()) { m.active -= 1 }
+    m.drag = .None
+    m.menu = .None
+}
+
+priv fn Model.open_palette(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    let side = if m.tab() is .Some(t) { t.focus } else { Side.Local }
+    let items: Vec<poraui.Item> = []
+    for a in m.actions() {
+        items.push(poraui.Item { key: "$a", label: a.label(side), icon: .Some(a.icon(side)), hint: a.shortcut(), danger: a == .Delete })
+    }
+    for s in m.sites {
+        items.push(poraui.Item { key: "site-${s.id}", label: "Connect to ${s.title()}", detail: s.subtitle(), icon: .Some(site_icon(s.protocol)) })
+    }
+    m.palette = poraui.PickerState.new(items)
+    m.menu = .None
+    m.dialog = .Palette
+    m.palette.overlay.show(ui.Id.none(), poraui.command_query_id(ui.key("root").child("palette")), mut cmds)
+}
+
+pub fn site_icon(p: Protocol) -> poraui.theme.IconName {
+    match p {
+        .S3 => .Cloud
+        .Sftp => .Terminal
+        _ => .Server
+    }
+}
+
+priv fn Model.name_done(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    let n = Naming { side: .Local }
+    if m.dialog is .Name { naming } { n = naming.clone() } else { return }
+    let ix = m.active
+    if ix >= m.tabs.len() { return }
+    let value = n.value.trim().clone()
+    let path = m.tabs[ix].panes[n.side.ix()].path.clone()
+    n.error = ""
+    if !safe_name(value) { n.error = "Use a name without slashes." }
+    for e in m.tabs[ix].panes[n.side.ix()].entries {
+        if e.name == value && value != n.from { n.error = "“$value” already exists here." }
+    }
+    if n.error.len > 0 {
+        m.dialog = .Name { naming: n }
+        return
+    }
+    m.hide(mut cmds)
+    if value == n.from { return }
+    let tab = m.tabs[ix].id
+    if n.from.len == 0 {
+        let _ = m.ask(tab, n.side, .MakeDir { path: child_path(path, value) }, .Change { side: n.side, select: value, said: "" })
+    } else {
+        let _ = m.ask(tab, n.side, .Rename { from: child_path(path, n.from), to: child_path(path, value), dir: n.dir },
+            .Change { side: n.side, select: value, said: "" })
+    }
+}
+
+priv fn Model.confirm(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    match m.dialog {
+        .Name { .. } => m.name_done(mut cmds)
+        .Forget { site } => {
+            let id = site
+            m.sites.retain { s => s.id != id }
+            m.effects.push(.Forget { site: id })
+            m.effects.push(.Save)
+            m.hide(mut cmds)
+        }
+        .Upload { edit } => {
+            let id = edit
+            // Agree first: closing the dialog may bring up the next question.
+            m.agree(id)
+            m.hide(mut cmds)
+        }
+        .Abandon { edit } => {
+            let id = edit
+            m.stop_edit(id)
+            m.hide(mut cmds)
+        }
+        .Leave => {
+            m.hide(mut cmds)
+            cmds.quit()
+        }
+        .Delete { side, items } => {
+            let which = side
+            let list = items.clone()
+            m.hide(mut cmds)
+            let ix = m.active
+            if ix >= m.tabs.len() { return }
+            let said = if list.len() == 1 { "${list[0].name} deleted" } else { "${list.len()} items deleted" }
+            let parent = m.tabs[ix].panes[which.ix()].path.clone()
+            let _ = m.ask(m.tabs[ix].id, which, .Delete { parent, items: list }, .Change { side: which, select: "", said })
+        }
+        _ => {}
+    }
+}
+
+priv fn Model.edit_form(mut m: Model, msg: Msg) {
+    if m.dialog is .Connect { form } {
+        let f = form.clone()
+        f.edit(msg)
+        f.error = ""
+        m.dialog = .Connect { form: f }
+    }
+}
+
+pub fn Form.edit(mut f: Form, msg: Msg) {
+    match msg {
+        .FormText { field, value } => match field {
+            .Name => f.site.name = value.clone()
+            .Host => {
+                // A pasted address is taken apart at once, a typed one when the form is submitted.
+                let pasted = value.len > f.site.host.len + 3
+                f.site.host = value.clone()
+                if pasted { f.split_address() }
+            }
+            .Port => f.port = value.clone()
+            .User => f.site.user = value.clone()
+            .Secret => f.secret.set(value)
+            .KeyFile => f.site.key_file = value.clone()
+            .Path => f.site.path = value.clone()
+            .Zone => f.site.aws_region = value.clone()
+            .Bucket => f.site.bucket = value.clone()
+            .Profile => f.site.aws_profile = value.clone()
+        }
+        .FormSecret { change } => f.secret.apply(change)
+        .FormProtocol { protocol } => f.site.protocol = protocol
+        .FormShow => f.secret.shown = !f.secret.shown
+        .FormTls => f.site.insecure_tls = !f.site.insecure_tls
+        .FormSsm => {
+            f.site.ssm = !f.site.ssm
+            // The profile knows the region better than S3's usual one, and Amazon Linux has this user.
+            if f.site.ssm && f.site.aws_region == "us-east-1" { f.site.aws_region = "" }
+            if f.site.ssm && f.site.user.len == 0 { f.site.user = "ec2-user" }
+        }
+        .FormImplicit => f.site.protocol = if f.site.protocol == .Ftps { .FtpsImplicit } else { .Ftps }
+        .FormPlain => f.site.protocol = if f.site.protocol == .Dav { .DavPlain } else { .Dav }
+        .FormVirtual => f.site.virtual_host = !f.site.virtual_host
+        _ => {}
+    }
+}
+
+/// Takes a full address in the server field apart. An S3 endpoint is itself a URL and stays, so
+/// a web address counts only once WebDAV has been chosen.
+priv fn Form.split_address(mut f: Form) {
+    if f.site.host.trim().starts_with("http") && !f.site.protocol.is_dav() { return }
+    let _ = f.paste_address(f.site.host.trim().clone())
+}
+
+/// The key file the person picked in the open panel.
+pub fn Model.key_chosen(mut m: Model, path: str) { m.edit_form(.FormText { field: .KeyFile, value: path.clone() }) }
+
+impl ui.App<Msg> for Model {
+    fn draw(m: Model, mut v: ui.View<Msg>) { draw_window(m, mut v) }
+
+    fn on(mut m: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        let ix = m.active
+        match msg {
+            .Wake => {}
+            .Tick => {}
+            .Do { action } => { if !dialog_open(m) { m.act(action, mut cmds) } }
+            .Pick { action } => m.act(action, mut cmds)
+            .SelectTab { index } => {
+                if index < m.tabs.len() {
+                    m.active = index
+                    m.menu = .None
+                }
+            }
+            .CloseTab { index } => m.close_tab(index)
+            .StepTab { back } => {
+                let n = m.tabs.len()
+                if n > 1 { m.active = if back { (m.active + n - 1) % n } else { (m.active + 1) % n } }
+            }
+            .OpenSite { id } => m.effects.push(.Unlock { site: id, edit: false })
+            .EditSite { id } => {
+                if m.sites.any({ s => s.id == id }) {
+                    m.effects.push(.Unlock { site: id, edit: true })
+                } else if ix < m.tabs.len() {
+                    // A connection that was never saved lives only in its tab.
+                    let login = m.tabs[ix].login.clone()
+                    m.show(.Connect { form: Form.of(login.site, login.secret) }, mut cmds)
+                }
+            }
+            .ForgetSite { id } => m.show(.Forget { site: id }, mut cmds)
+            .FormText { .. } => m.edit_form(msg)
+            .FormSecret { .. } => m.edit_form(msg)
+            .FormProtocol { .. } => m.edit_form(msg)
+            .FormShow => m.edit_form(msg)
+            .FormTls => m.edit_form(msg)
+            .FormSsm => m.edit_form(msg)
+            .FormImplicit => m.edit_form(msg)
+            .FormPlain => m.edit_form(msg)
+            .FormVirtual => m.edit_form(msg)
+            .FormKey => m.effects.push(.ChooseKey)
+            .Submit { save } => m.submit(save, mut cmds)
+            .Focus { side } => { if ix < m.tabs.len() { m.tabs[ix].focus = side } }
+            .NewFolder { side } => m.act_on(side, .NewFolder, mut cmds)
+            .Reload { side } => m.act_on(side, .Refresh, mut cmds)
+            .SendSide { side } => m.act_on(side, .Transfer, mut cmds)
+            .Go { side, path } => {
+                if ix < m.tabs.len() {
+                    m.tabs[ix].focus = side
+                    m.go(ix, side, path, true)
+                }
+            }
+            .Order { side, column } => {
+                if ix < m.tabs.len() {
+                    let same = m.tabs[ix].panes[side.ix()].sort == column
+                    // Sizes and dates are most useful largest and newest first.
+                    m.tabs[ix].panes[side.ix()].descending = if same { !m.tabs[ix].panes[side.ix()].descending } else { column != .Name }
+                    m.tabs[ix].panes[side.ix()].sort = column
+                    m.tabs[ix].panes[side.ix()].arrange()
+                }
+            }
+            .Filter { side, value } => {
+                if ix < m.tabs.len() {
+                    m.tabs[ix].focus = side
+                    m.tabs[ix].panes[side.ix()].filter = value.clone()
+                    m.tabs[ix].panes[side.ix()].offset = 0.0
+                    m.tabs[ix].panes[side.ix()].arrange()
+                }
+            }
+            .Scroll { side, dy } => {
+                if ix < m.tabs.len() {
+                    let max = m.max_offset(side)
+                    let at = m.tabs[ix].panes[side.ix()].offset
+                    m.tabs[ix].panes[side.ix()].offset = std.f32.clamp(at + dy, 0.0, max)
+                }
+            }
+            .Press { side, row, x, y, mods, clicks } => {
+                if ix >= m.tabs.len() || row >= m.tabs[ix].panes[side.ix()].rows.len() { return }
+                m.menu = .None
+                m.tabs[ix].focus = side
+                if clicks >= 2 && !mods.cmd && !mods.shift {
+                    m.drag = .None
+                    return m.activate(side, row, mut cmds)
+                }
+                let name = m.tabs[ix].panes[side.ix()].entries[m.tabs[ix].panes[side.ix()].rows[row]].name.clone()
+                let had = m.tabs[ix].panes[side.ix()].picked.contains(name)
+                // Pressing one of several selected rows may begin dragging all of them.
+                if !had || mods.cmd || mods.shift { m.pick(side, row, mods) }
+                m.drag = .Some(Drag {
+                    tab: m.tabs[ix].id, side, dir: m.tabs[ix].panes[side.ix()].path.clone(), cargo: []
+                    start_x: x, start_y: y, x, y, row, settle: had && !mods.cmd && !mods.shift
+                })
+            }
+            .Drag { x, y } => {
+                let started = false
+                if m.drag is .Some(d) {
+                    let live = d.live || (x - d.start_x).abs() + (y - d.start_y).abs() > DRAG_SLOP
+                    started = live && !d.live
+                    m.drag = .Some(Drag { x, y, live, ..d.clone() })
+                }
+                if started && ix < m.tabs.len() {
+                    if m.drag is .Some(d) {
+                        let cargo = m.tabs[ix].panes[d.side.ix()].cargo()
+                        m.drag = .Some(Drag { cargo, ..d.clone() })
+                    }
+                }
+                // Holding a drag over another tab brings that tab forward.
+                if m.drag is .Some(d) {
+                    if d.live && m.tab_at(x, y) is .Some(i) { m.active = i }
+                }
+            }
+            .Drop => {
+                let aim = m.aim()
+                let d = m.drag.take() ?? { return }
+                if !d.live {
+                    if d.settle && ix < m.tabs.len() { m.settle_click(d.side, d.row) }
+                    return
+                }
+                if aim is .Some(a) { if a.ok { m.land(d.cargo.clone(), .Some(d.side), a, mut cmds) } }
+            }
+            .DragEnd => m.drag = .None
+            .Context { side, row, x, y } => {
+                if ix >= m.tabs.len() { return }
+                m.tabs[ix].focus = side
+                m.drag = .None
+                match row {
+                    .Some(r) => {
+                        if r < m.tabs[ix].panes[side.ix()].rows.len() {
+                            let name = m.tabs[ix].panes[side.ix()].entries[m.tabs[ix].panes[side.ix()].rows[r]].name.clone()
+                            if !m.tabs[ix].panes[side.ix()].picked.contains(name) { m.pick(side, r, ui.Mods {}) }
+                        }
+                    }
+                    .None => m.tabs[ix].panes[side.ix()].picked.clear()
+                }
+                m.menu = .Some(Menu { side, x, y })
+            }
+            .Blank { side } => {
+                if ix < m.tabs.len() {
+                    m.menu = .None
+                    m.tabs[ix].focus = side
+                    m.tabs[ix].panes[side.ix()].picked.clear()
+                }
+            }
+            .Step { by, extend } => {
+                if ix >= m.tabs.len() || dialog_open(m) { return }
+                let side = m.tabs[ix].focus
+                let n = m.tabs[ix].panes[side.ix()].rows.len()
+                if n == 0 { return }
+                let at = m.tabs[ix].panes[side.ix()].cursor.to_i64()
+                // With nothing selected, the first arrow key selects the row at the cursor.
+                let to = if m.tabs[ix].panes[side.ix()].picked.len() == 0 && by.abs() == 1 { at } else { at + by }
+                m.pick(side, std.num.clamp(to, 0, n.to_i64() - 1).to_u64(), ui.Mods { shift: extend })
+                m.follow(side)
+            }
+            .CloseMenu => m.menu = .None
+            .NameText { value } => {
+                if m.dialog is .Name { naming } {
+                    let n = naming.clone()
+                    n.value = value.clone()
+                    n.error = ""
+                    m.dialog = .Name { naming: n }
+                }
+            }
+            .Confirm => m.confirm(mut cmds)
+            .Dismiss => {
+                if m.dialog is .Upload { edit } { if m.edit_at(edit) is .Some(i) { m.edits[i].doubt = .None } }
+                m.hide(mut cmds)
+            }
+            .EditRow { edit } => m.edit_clicked(edit, mut cmds)
+            .StopEdit { edit } => {
+                let i = m.edit_at(edit) ?? { return }
+                if m.edits[i].stage != .Open { return }
+                if m.edits[i].unsent() { m.show(.Abandon { edit }, mut cmds) } else { m.stop_edit(edit) }
+            }
+            .Leave => m.effects.push(.Depart)
+            .Settle { choice } => {
+                if m.dialog is .Clash { clash } {
+                    let c = clash.clone()
+                    m.hide(mut cmds)
+                    m.enqueue(c.batch, c.names, c.all, choice)
+                }
+            }
+            .Stop { transfer } => {
+                let i = m.transfers.find_index { t => t.id == transfer } ?? { return }
+                if m.transfers[i].stage == .Queued {
+                    m.transfers[i].stage = .Cancelled
+                    if m.transfers[i].edit != 0 { m.edit_carried(m.transfers[i].edit, m.transfers[i].work.to, .Cancelled, mut cmds) }
+                }
+                if m.transfers[i].stage == .Running { m.effects.push(.Cancel { slot: m.transfers[i].slot }) }
+            }
+            .Retry { transfer } => {
+                let i = m.transfers.find_index { t => t.id == transfer } ?? { return }
+                if m.transfers[i].stage == .Failed || m.transfers[i].stage == .Cancelled {
+                    if m.transfers[i].edit != 0 { return m.retry_edit(i) }
+                    m.transfers[i].stage = .Queued
+                    m.transfers[i].note = ""
+                    m.schedule()
+                }
+            }
+            .Trust => {
+                if ix < m.tabs.len() {
+                    // Only this one attempt may record a key.
+                    m.tabs[ix].login.accept_host = true
+                    m.connect(ix)
+                    m.tabs[ix].login.accept_host = false
+                }
+            }
+            .Command { event } => {
+                let choice = m.palette.apply(event, mut cmds)
+                if !m.palette.overlay.open { m.dialog = .None }
+                if choice is .Some(i) {
+                    let all = m.actions()
+                    if i < all.len() { m.act(all[i], mut cmds) }
+                    else if i - all.len() < m.sites.len() { m.effects.push(.Unlock { site: m.sites[i - all.len()].id, edit: false }) }
+                }
+                m.next_dialog()
+            }
+            .Toast { key } => m.toasts.retain { t => t.key != key }
+            .Finder { x, y, over } => m.finder = if over && !dialog_open(m) { .Some((x, y)) } else { .None }
+        }
+    }
+}
+
+/// A plain click on one of several selected rows leaves only that row selected.
+priv fn Model.settle_click(mut m: Model, side: Side, row: u64) {
+    if row < m.tabs[m.active].panes[side.ix()].rows.len() { m.pick(side, row, ui.Mods {}) }
+}
+
+/// Width of one tab in the strip.
+pub fn Model.tab_width(m: Model) -> f32 {
+    let room = m.w - SIDEBAR_W - GAP - 40.0
+    std.f32.clamp(room / std.num.max(1, m.tabs.len()).to_f32() - 6.0, 60.0, 210.0)
+}
+
+pub fn Model.tab_at(m: Model, x: f32, y: f32) -> Option<u64> {
+    if y < TITLE_H || y >= TITLE_H + TABS_H || x < SIDEBAR_W { return .None }
+    let i = ((x - SIDEBAR_W) / (m.tab_width() + 6.0)).to_u64()
+    if i < m.tabs.len() { .Some(i) } else { .None }
+}
