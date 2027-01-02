@@ -68,6 +68,8 @@ Tabs and transfers to the same instance share one session, which ends with the l
   servers give dates to the minute, so a change of the same length within that minute goes unnoticed.
 - Edited copies live in `Edits` beside the settings until you stop editing or quit. Copies with changes
   that were not uploaded go to the Trash.
+- AWS limits a Session Manager session to about 1 MB/s. Transfers to the same instance share that, so
+  running several at once is no faster. For large files, go through S3.
 - If Stow crashes, a Session Manager session stays open until AWS ends it for being idle.
 - Files cannot be dragged from one server straight to another.
 - Symbolic links inside a transferred folder are skipped and counted.

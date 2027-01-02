@@ -929,6 +929,7 @@ priv fn connect_dialog(mut v: ui.View<Msg>, t: poraui.theme.Theme, f: Form, save
             }
         }
         if s.protocol == .Ftp { poraui.text(mut v, "plain", "FTP sends the password and files unencrypted. Prefer SFTP or FTPS.", t, poraui.Text { size: t.font_xs, muted: true, width: .Fill }) }
+        if s.protocol == .Sftp && s.ssm { poraui.text(mut v, "slow", "AWS limits this to about 1 MB/s. For large files, S3 is faster.", t, poraui.Text { size: t.font_xs, muted: true, width: .Fill }) }
         if s.protocol == .DavPlain { poraui.text(mut v, "plain", "HTTP sends files unencrypted, and often the password too.", t, poraui.Text { size: t.font_xs, muted: true, width: .Fill }) }
         if f.error.len > 0 { poraui.field_error(mut v, "error", f.error, t) }
         v.key(.Enter, ui.Mods {}, .Submit { save: true })
