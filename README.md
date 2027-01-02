@@ -5,7 +5,7 @@ to EC2 instances through AWS Session Manager. Written in Blood with [PoraUI](htt
 
 ## Run
 
-Needs Blood 0.0.28 and Homebrew's curl, which Stow loads at run time. The curl that comes with
+Needs Blood 0.0.30 and Homebrew's curl, which Stow loads at run time. The curl that comes with
 macOS cannot do SFTP.
 
     brew install curl
